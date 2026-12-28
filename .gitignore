@@ -1,0 +1,11 @@
+# Local config and data
+/local/
+.env
+*.env
+*.db
+*.db-wal
+*.db-shm
+
+# Build
+/build/
+.DS_Store

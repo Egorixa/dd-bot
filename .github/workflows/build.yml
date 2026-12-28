@@ -1,0 +1,58 @@
+name: build
+
+on: push
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # Same release as on the server: the binary uses the system libraries.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: release
+            options: -DCMAKE_BUILD_TYPE=Release
+          - name: sanitizers
+            options: -DCMAKE_BUILD_TYPE=Debug -DDDBOT_SANITIZE=ON
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends \
+            cmake ninja-build libcurl4-openssl-dev nlohmann-json3-dev
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja ${{ matrix.options }}
+          cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j 2
+      - name: Check the service file
+        if: matrix.name == 'release'
+        run: |
+          sudo install -D build/ddbot /opt/ddbot/ddbot
+          sudo useradd --system ddbot
+          systemd-analyze verify deploy/ddbot.service
+      - name: Strip
+        if: matrix.name == 'release'
+        run: |
+          strip build/ddbot
+          ls -l build/ddbot
+          ldd build/ddbot
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.name == 'release'
+        with:
+          name: ddbot-linux-x86_64
+          path: build/ddbot
+          retention-days: 14
