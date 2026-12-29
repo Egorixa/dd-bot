@@ -16,6 +16,7 @@ constexpr int kLatestDigest = 22 * 60;  // a missed digest is not sent after thi
 constexpr std::int64_t kPageSize = 10;
 constexpr int kMonthsAhead = 12;
 constexpr std::int64_t kPauseReminderDays = 14;
+constexpr std::int64_t kMaxPauseDays = 400;
 constexpr std::size_t kMaxSubject = 40;
 constexpr std::size_t kMaxTitle = 150;
 constexpr std::size_t kMaxName = 30;
@@ -33,6 +34,12 @@ json row(std::initializer_list<json> buttons) {
 }
 
 json main_keyboard() { return json::array({row({button("Список", "open"), button("Добавить", "add")})}); }
+
+json digest_keyboard() {
+    json keyboard = main_keyboard();
+    keyboard.push_back(row({button("Настроить сводку", "settings")}));
+    return keyboard;
+}
 
 std::vector<std::string> split(const std::string& data) {
     std::vector<std::string> parts;
@@ -99,14 +106,6 @@ bool same_content(const Item& a, const Item& b) {
            a.due_at == b.due_at && a.has_time == b.has_time && users(a) == users(b);
 }
 
-std::string pause_text(const User& user) {
-    if (user.pause_open) {
-        return "Сводка выключена, пока не включишь. Раз в 2 недели буду об этом напоминать.";
-    }
-    return "Сводка выключена. Снова придёт: " + msk::day_short(user.pause_day) + " в " +
-           msk::clock(user.digest_minute) + ".";
-}
-
 // Days before `from` cannot be chosen.
 json calendar(const std::string& prefix, int month, std::int64_t today, std::int64_t from) {
     const auto day_button = [&](const std::string& text, std::int64_t day) {
@@ -165,11 +164,11 @@ Bot::Bot(Store& store, const std::vector<std::int64_t>& allowed_ids, std::int64_
     store_.enqueue("setMyCommands",
                    {{"commands", json::array({command("add", "Добавить дедлайн"),
                                               command("list", "Список дедлайнов"),
-                                              command("settings", "Время сводки")})}},
+                                              command("settings", "Сводка: время, выключить на срок")})}},
                    now, "commands");
-    // Whoever has not seen the button of the Mini App yet gets it at once.
+    // Whoever has no button of the Mini App yet, or an old one, gets it at once.
     for (const auto id : users_) {
-        if (store_.state("app_shown:" + std::to_string(id)) == 0) app_changed({id}, now);
+        if (store_.state("app_shown:" + std::to_string(id)) < kAppVersion) app_changed({id}, now);
     }
     transaction.commit();
 }
@@ -246,9 +245,10 @@ void Bot::on_button(Context& c, const std::string& data) {
     const auto value = args.size() > 1 ? number(args[1]) : std::nullopt;
 
     if (action == "noop") return;
-    if (action == "add" || action == "open") {
+    if (action == "add" || action == "open" || action == "settings") {
         c.message.reset();  // the message with this button stays in the chat
-        return action == "add" ? start_add(c) : show_list(c, "mine", 0);
+        if (action == "add") return start_add(c);
+        return action == "open" ? show_list(c, "mine", 0) : show_settings(c);
     }
     if (action == "list" && args.size() == 3) return show_list(c, args[1], number(args[2]).value_or(0));
     if (action == "w" && args.size() >= 3) return on_draft_button(c, args);
@@ -284,10 +284,9 @@ void Bot::show_help(Context& c) {
          "Я слежу за дедлайнами, контрольными и экзаменами.\n\n"
          "/add  добавить дедлайн\n"
          "/list  список, отметить готовое, изменить\n"
-         "/settings  время сводки\n\n" +
-             (user.paused ? pause_text(user)
-                          : "Сводка приходит каждый день в " + msk::clock(user.digest_minute) + "."),
-         main_keyboard());
+         "/settings  сводка: время или выключить на срок\n\n" +
+             digest_status(user),
+         digest_keyboard());
 }
 
 // ---------------------------------------------------------------- list and items
@@ -525,7 +524,7 @@ void Bot::notify(std::int64_t user, const std::string& title, const Item& item, 
 void Bot::show_settings(Context& c) {
     const User user = store_.user(c.user);
     if (user.paused) {
-        return show(c, pause_text(user) + "\n\nОтдельные напоминания о дедлайнах приходят как обычно.",
+        return show(c, digest_status(user) + "\n\nОтдельные напоминания о дедлайнах приходят как обычно.",
                     json::array({row({button("Включить сводку", "pause:0")}),
                                  row({button("Изменить срок", "off:menu")})}));
     }
@@ -542,45 +541,57 @@ void Bot::show_settings(Context& c) {
     }
     keyboard.push_back(row({button("Выключить сводку", "off:menu")}));
     show(c,
-         "Сводка приходит каждый день в " + msk::clock(user.digest_minute) +
-             " по Москве.\n\nМожно выбрать другое время или выключить её на срок.",
+         digest_status(user) + "\n\nМожно выбрать другое время или выключить её на срок.",
          keyboard);
 }
 
+std::string Bot::digest_status(const User& user) const {
+    if (!user.paused) {
+        return "Сводка приходит каждый день в " + msk::clock(user.digest_minute) + " по Москве.";
+    }
+    if (user.pause_open) {
+        return "Сводка выключена, пока не включишь. Раз в 2 недели буду об этом напоминать.";
+    }
+    return "Сводка выключена. Снова придёт: " + msk::day_short(user.pause_day) + " в " +
+           msk::clock(user.digest_minute) + ".";
+}
+
+bool Bot::set_digest(std::int64_t id, std::int64_t minute, std::int64_t pause, std::int64_t now) {
+    const std::int64_t today = msk::day_of(now);
+    if (minute < 0 || minute >= kLatestDigest) return false;
+    if (pause != kDigestOn && pause != kDigestOff && (pause <= today || pause > today + kMaxPauseDays)) {
+        return false;
+    }
+    User user = store_.user(id);
+    user.digest_minute = static_cast<int>(minute);
+    if (pause == kDigestOn) {
+        // Switching on in the afternoon must not bring the morning digest.
+        if (user.paused && msk::minute_of(now) >= minute) user.digest_last_day = today;
+        user.paused = false;
+    } else if (pause != kDigestOff || !user.paused || !user.pause_open) {
+        user.paused = true;
+        user.pause_open = pause == kDigestOff;
+        user.pause_day = user.pause_open ? today + kPauseReminderDays : pause;
+    }
+    store_.save_user(user);
+    app_changed({id}, now);
+    return true;
+}
+
 void Bot::on_digest_time(Context& c, int minute) {
-    if (minute < 0 || minute >= kLatestDigest) {
+    const User user = store_.user(c.user);
+    const auto pause = !user.paused ? kDigestOn : user.pause_open ? kDigestOff : user.pause_day;
+    if (!set_digest(c.user, minute, pause, c.now)) {
         c.toast = kStaleButton;
         return;
     }
-    User user = store_.user(c.user);
-    if (user.digest_minute == minute) return;
-    user.digest_minute = minute;
-    store_.save_user(user);
     c.toast = "Сводка будет в " + msk::clock(minute);
     show_settings(c);
 }
 
 void Bot::switch_digest_on(Context& c) {
-    User user = store_.user(c.user);
-    if (user.paused) {
-        user.paused = false;
-        // Switching on in the afternoon must not bring the morning digest.
-        if (msk::minute_of(c.now) >= user.digest_minute) {
-            user.digest_last_day = msk::day_of(c.now);
-        }
-        store_.save_user(user);
-        c.toast = "Сводка включена";
-    }
-    show_settings(c);
-}
-
-void Bot::pause_digest(Context& c, std::int64_t days) {
-    User user = store_.user(c.user);
-    user.paused = true;
-    user.pause_open = days == 0;
-    user.pause_day = msk::day_of(c.now) + (days == 0 ? kPauseReminderDays : days);
-    store_.save_user(user);
-    c.toast = "Сводка выключена";
+    set_digest(c.user, store_.user(c.user).digest_minute, kDigestOn, c.now);
+    c.toast = "Сводка включена";
     show_settings(c);
 }
 
@@ -599,15 +610,18 @@ void Bot::on_pause_button(Context& c, const Args& args) {
                                  row({button("‹ Назад", "off:back")})}));
     }
     if (action == "back") return show_settings(c);
-    if (action == "for" && value && *value >= 0 && *value <= 366) return pause_digest(c, *value);
+    std::int64_t pause = kDigestOn;
+    if (action == "for" && value && *value >= 0) pause = *value == 0 ? kDigestOff : today + *value;
+    if (action == "day" && value && *value > 0) pause = *value;
+    if (pause != kDigestOn && set_digest(c.user, store_.user(c.user).digest_minute, pause, c.now)) {
+        c.toast = "Сводка выключена";
+        return show_settings(c);
+    }
     if (action == "month" && value) {
         const auto chosen = std::clamp<std::int64_t>(*value, month, month + kMonthsAhead);
         json keyboard = calendar("off:", static_cast<int>(chosen), today, today + 1);
         keyboard.push_back(row({button("‹ Назад", "off:menu")}));
         return show(c, "С какого дня снова присылать сводку?", keyboard);
-    }
-    if (action == "day" && value && *value > today && msk::month_of(*value) <= month + kMonthsAhead) {
-        return pause_digest(c, *value - today);
     }
     c.toast = kStaleButton;
 }
@@ -665,7 +679,7 @@ void Bot::send_digests(std::int64_t now) {
             user.pause_day = today + kPauseReminderDays;
         } else {
             send(id, (user.paused ? "Сводка снова включена.\n\n" : "") + digest_text(items, now),
-                 main_keyboard(), now, key);
+                 digest_keyboard(), now, key);
             user.paused = false;
             user.digest_last_day = today;
         }

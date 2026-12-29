@@ -17,6 +17,10 @@ const PINGS = {
 };
 const MAX_MESSAGE = 4096; // bytes, the limit of Telegram
 const MONTHS_AHEAD = 12;
+// "pause" of the digest: on, off without an end, or the day when it comes back.
+const ON = -1;
+const OFF = 0;
+const LATEST_DIGEST = 22 * 60;
 
 const $ = (id) => document.getElementById(id);
 
@@ -103,6 +107,9 @@ const state = {
   month: 0,
   chosen: null,   // day
   form: null,     // the item being edited, or a new one
+  digest: null,   // { minute, pause }, as saved in the bot; null if the bot is too old
+  newDigest: null,   // the same, changed here but not sent yet
+  digestForm: null,  // the same, while its screen is open
 };
 
 const visible = () => state.items.filter((item) => item.kind === 0 || !isLate(item));
@@ -119,10 +126,11 @@ function changes() {
   put('edit', state.items.filter((item) => item.edited && item.status !== 'deleted').map(pack));
   put('done', having('done').map((item) => item.id));
   put('del', having('deleted').map((item) => item.id));
+  if (state.newDigest) result.g = { t: state.newDigest.minute, p: state.newDigest.pause };
   return result;
 }
 
-const countChanges = () => state.items.filter((item) => item.status).length;
+const countChanges = () => state.items.filter((item) => item.status).length + (state.newDigest ? 1 : 0);
 const messageSize = () => new TextEncoder().encode(JSON.stringify(changes())).length;
 
 // ---------------------------------------------------------------- drawing
@@ -227,11 +235,15 @@ function draw() {
   drawCalendar();
   drawList();
   const count = countChanges();
-  $('bar').hidden = count === 0 || state.form !== null;
+  const editing = state.form !== null || state.digestForm !== null;
+  $('bar').hidden = count === 0 || editing;
   $('save').textContent = `Сохранить изменения: ${count}`;
-  $('home').hidden = state.form !== null;
+  $('home').hidden = editing;
   $('form').hidden = state.form === null;
-  telegram.post('web_app_setup_closing_behavior', { need_confirmation: count > 0 || state.form !== null });
+  $('digest').hidden = state.digestForm === null;
+  $('open-digest').hidden = state.digest === null;
+  $('open-digest').classList.toggle('changed', state.newDigest !== null);
+  telegram.post('web_app_setup_closing_behavior', { need_confirmation: count > 0 || editing });
 }
 
 // ---------------------------------------------------------------- form
@@ -361,6 +373,63 @@ function readTime() {
   drawForm();
 }
 
+// ---------------------------------------------------------------- digest settings
+
+function drawDigest() {
+  const { minute, pause } = state.digestForm;
+  const setPause = (value) => {
+    state.digestForm.pause = value;
+    $('digest-day').value = value > 0 ? isoDate(value) : '';
+    drawDigest();
+  };
+  choices($('digest-on'), [[true, 'Включена'], [false, 'Выключена']], (on) => on === (pause === ON),
+    (on) => { if (on !== (pause === ON)) setPause(on ? ON : today() + 7); }, 'aria-checked');
+  $('digest-off-block').hidden = pause === ON;
+  choices($('digest-for'), [[3, '3 дня'], [7, 'Неделя'], [14, '2 недели'], [30, 'Месяц'], [OFF, 'Пока не включу']],
+    (days) => pause === (days === OFF ? OFF : today() + days),
+    (days) => setPause(days === OFF ? OFF : today() + days), 'aria-pressed');
+
+  const time = minute === null ? '' : ` в ${clock(minute)}`;
+  let note = `Каждый день${time} по Москве.`;
+  if (pause === OFF) note = 'Раз в 2 недели бот напомнит, что сводка выключена.';
+  if (pause > 0) note = `Снова придёт: ${longDay(pause)}${time}.`;
+  if (pause === null) note = 'Выбери срок или дату.';
+  $('digest-note').textContent = pause === ON || pause === null ? note : `${note} Отдельные напоминания о дедлайнах приходят как обычно.`;
+}
+
+function openDigest() {
+  state.digestForm = { ...(state.newDigest || state.digest) };
+  const { minute, pause } = state.digestForm;
+  $('digest-time').value = clock(minute);
+  $('digest-day').value = pause > 0 ? isoDate(pause) : '';
+  $('digest-day').min = isoDate(today() + 1);
+  $('digest-day').max = isoDate(today() + 366);
+  $('digest-error').textContent = '';
+  drawDigest();
+  draw();
+  scrollTo(0, 0);
+}
+
+function closeDigest() {
+  state.digestForm = null;
+  draw();
+  scrollTo(0, 0);
+}
+
+function applyDigest() {
+  const { minute, pause } = state.digestForm;
+  let problem = '';
+  if (minute === null) problem = 'Выбери время.';
+  else if (minute >= LATEST_DIGEST) problem = 'Сводка может приходить не позже 21:59.';
+  else if (pause === null) problem = 'Выбери срок или дату.';
+  else if (pause > 0 && pause <= today()) problem = 'Выбери день не раньше завтрашнего.';
+  $('digest-error').textContent = problem;
+  if (problem) return;
+  const same = minute === state.digest.minute && pause === state.digest.pause;
+  state.newDigest = same ? null : { minute, pause };
+  closeDigest();
+}
+
 // ---------------------------------------------------------------- start
 
 function send() {
@@ -406,6 +475,8 @@ function start() {
   state.items = data.i.map(([id, kind, subject, title, day, minute, who, pings]) => ({
     id, kind, subject, title, day, minute, who, pings, status: '', edited: false,
   }));
+  // A pause that has ended is over even if the button is older than that.
+  if (data.g) state.digest = { minute: data.g.t, pause: data.g.p > 0 && data.g.p <= today() ? ON : data.g.p };
   state.month = monthOf(today());
   const made = data.t / 60 + 180;
   $('as-of').textContent = `Данные на ${longDay(Math.floor(made / 1440))}, ${clock(Math.floor(made) % 1440)}.`
@@ -415,6 +486,18 @@ function start() {
   $('next').onclick = () => { state.month += 1; draw(); };
   $('add').onclick = () => openForm(null);
   $('save').onclick = send;
+  $('open-digest').onclick = openDigest;
+  $('digest-back').onclick = closeDigest;
+  $('digest').onsubmit = (event) => { event.preventDefault(); applyDigest(); };
+  $('digest-time').oninput = () => {
+    const [hours, minutes] = $('digest-time').value.split(':').map(Number);
+    state.digestForm.minute = $('digest-time').value ? hours * 60 + minutes : null;
+    drawDigest();
+  };
+  $('digest-day').oninput = () => {
+    state.digestForm.pause = $('digest-day').value ? dayFromIso($('digest-day').value) : null;
+    drawDigest();
+  };
   $('back').onclick = closeForm;
   $('remove').onclick = removeItem;
   $('form').onsubmit = (event) => { event.preventDefault(); applyForm(); };

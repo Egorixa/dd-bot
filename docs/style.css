@@ -101,7 +101,10 @@ h1 { font-size: 18px; font-weight: 600; }
 }
 .wide.plain { background: none; color: var(--accent); margin-top: 4px; }
 .wide.danger { color: var(--exam); }
-main > .wide { background: var(--card); color: var(--accent); }
+.top-buttons { display: flex; gap: 8px; }
+.top-buttons .wide { background: var(--card); color: var(--accent); flex: 1 1 auto; }
+.top-buttons .wide:last-child { flex: 0 1 auto; width: auto; padding: 10px 20px; }
+.top-buttons .changed::after { content: " •"; }
 #bar {
   position: fixed; inset: auto 0 0; background: var(--page); border-top: 1px solid var(--line);
   padding: 0 12px calc(12px + env(safe-area-inset-bottom));

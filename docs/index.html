@@ -7,8 +7,8 @@
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex">
 <title>Календарь дедлайнов</title>
-<link rel="stylesheet" href="style.css?v=1">
-<script src="app.js?v=1" defer></script>
+<link rel="stylesheet" href="style.css?v=2">
+<script src="app.js?v=2" defer></script>
 </head>
 <body>
 
@@ -30,7 +30,10 @@
     </div>
   </section>
 
-  <button type="button" class="wide" id="add">Добавить дедлайн</button>
+  <div class="top-buttons">
+    <button type="button" class="wide" id="add">Добавить дедлайн</button>
+    <button type="button" class="wide" id="open-digest">Сводка</button>
+  </div>
   <div id="list"></div>
   <p class="note" id="as-of"></p>
 </main>
@@ -78,6 +81,29 @@
     <button type="submit" class="wide" id="apply"></button>
     <button type="button" class="wide plain" id="back">Назад</button>
     <button type="button" class="wide plain danger" id="remove">Удалить дедлайн</button>
+  </div>
+</form>
+
+<form id="digest" hidden autocomplete="off" novalidate>
+  <h1>Утренняя сводка</h1>
+  <div class="segments" id="digest-on" role="radiogroup" aria-label="Утренняя сводка"></div>
+  <label class="field">
+    <span>Во сколько присылать</span>
+    <input id="digest-time" type="time">
+  </label>
+  <div id="digest-off-block">
+    <p class="caption">На сколько выключить</p>
+    <div class="chips" id="digest-for"></div>
+    <label class="field">
+      <span>С какого дня снова присылать</span>
+      <input id="digest-day" type="date">
+    </label>
+  </div>
+  <p class="note left" id="digest-note"></p>
+  <p class="error" id="digest-error" role="alert"></p>
+  <div class="actions">
+    <button type="submit" class="wide">Готово</button>
+    <button type="button" class="wide plain" id="digest-back">Назад</button>
   </div>
 </form>
 

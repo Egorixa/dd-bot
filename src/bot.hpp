@@ -66,8 +66,12 @@ private:
     void on_digest_time(Context& c, int minute);
     void switch_digest_on(Context& c);
     void on_pause_button(Context& c, const Args& args);
-    // days = 0 means "until switched on".
-    void pause_digest(Context& c, std::int64_t days);
+    // pause: kDigestOn, kDigestOff (no end date) or the day when the digest comes back.
+    // Returns false and changes nothing if the values make no sense.
+    static constexpr std::int64_t kDigestOn = -1;
+    static constexpr std::int64_t kDigestOff = 0;
+    bool set_digest(std::int64_t user, std::int64_t minute, std::int64_t pause, std::int64_t now);
+    std::string digest_status(const User& user) const;
 
     void start_add(Context& c);
     void start_edit(Context& c, const Item& item);
@@ -88,6 +92,8 @@ private:
     nlohmann::json app_keyboard(std::int64_t user, std::int64_t now);
     void on_app_data(Context& c, const std::string& data);
     std::string save_from_app(Context& c, const nlohmann::json& change, bool is_new, Item& item);
+    // Increased when the page needs something new in the link: everybody gets a new button then.
+    static constexpr std::int64_t kAppVersion = 2;
     // The link in the button is out of date for these users.
     void app_changed(const std::vector<std::int64_t>& users, std::int64_t now);
     void refresh_app_buttons(std::int64_t now);

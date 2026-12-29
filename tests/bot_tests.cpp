@@ -715,6 +715,45 @@ void test_app_round_trip() {
     CHECK(data.at("i").size() == 1 && data.at("i").at(0).at(2) == "Матан" && data.at("i").at(0).at(6) == 3);
 }
 
+void test_app_digest_settings() {
+    Chat chat({kEgor, kSasha}, at(kMonday, 12), kApp);
+    const auto change = [&](const json& settings) {
+        chat.send_app_data(kEgor, json{{"v", 1}, {"g", settings}}.dump());
+        return chat.screen(kEgor).text;
+    };
+    CHECK_EQUAL(change({{"t", 555}, {"p", -1}}), "Настройки\n• Сводка приходит каждый день в 09:15 по Москве.");
+    CHECK(chat.app_data(kEgor).at("g") == json({{"t", 555}, {"p", -1}}));
+    CHECK_EQUAL(change({{"t", 555}, {"p", kMonday + 5}}), "Настройки\n• Сводка выключена. Снова придёт: сб 16.01 в 09:15.");
+    CHECK(chat.app_data(kEgor).at("g") == json({{"t", 555}, {"p", kMonday + 5}}));
+    CHECK(contains(change({{"t", 480}, {"p", 0}}), "Раз в 2 недели"));
+    CHECK(chat.app_data(kEgor).at("g").at("p") == 0);
+    CHECK(chat.store.user(kEgor).pause_day == kMonday + 14);
+    chat.now += 5 * 86400;
+    change({{"t", 540}, {"p", 0}});  // a new time does not move the reminder
+    CHECK(chat.store.user(kEgor).pause_day == kMonday + 14);
+
+    const auto before = chat.store.user(kEgor);
+    for (const json& bad : std::vector<json>{{{"t", 1320}, {"p", -1}}, {{"t", -1}, {"p", -1}}, {{"t", 480}},
+                                             {{"t", 480}, {"p", -2}}, {{"t", 480}, {"p", 5}},
+                                             {{"t", 480}, {"p", INT64_MAX}}, {{"p", -1}}, {{"t", "8"}, {"p", -1}},
+                                             json(nullptr), json(5), json::array({480, -1})}) {
+        CHECK(contains(change(bad), "Непонятные настройки сводки"));
+    }
+    const auto after = chat.store.user(kEgor);
+    CHECK(after.paused == before.paused && after.digest_minute == before.digest_minute);
+    CHECK(!chat.store.user(kSasha).paused);
+
+    // Settings changed in the chat reach the button too.
+    chat.type(kEgor, "/settings");
+    chat.press(kEgor, "Включить сводку");
+    chat.now += 15;
+    chat.tick();
+    CHECK(chat.app_data(kEgor).at("g").at("p") == -1);
+    chat.type(kEgor, "/start");
+    chat.press(kEgor, "Настроить сводку");
+    CHECK(chat.has_button(kEgor, "Выключить сводку"));
+}
+
 void test_app_button_is_refreshed() {
     Chat chat({kEgor}, at(kMonday, 9), kApp);
     chat.now += 15;
@@ -746,6 +785,25 @@ void test_app_button_is_refreshed() {
     plain.now += 60;
     plain.tick();
     CHECK(plain.links.empty());
+}
+
+// After an upgrade the old button is replaced once.
+void test_app_upgrade() {
+    Store store(":memory:");
+    store.set_state("app_shown:" + std::to_string(kEgor), 1);
+    const auto start = [&](std::int64_t now) {
+        Bot bot(store, {kEgor}, now, kApp);
+        bot.tick(now + 15);
+        std::vector<std::string> texts;
+        while (const auto request = store.next_outgoing(now)) {
+            if (request->method == "sendMessage") texts.push_back(request->params.at("text"));
+            bot.on_sent(*request, {{"message_id", 1}}, now);
+        }
+        return texts;
+    };
+    const auto texts = start(at(kMonday, 9));
+    CHECK(texts.size() == 1 && contains(texts.at(0), "появилась кнопка «Сводка»"));
+    CHECK(start(at(kMonday, 10)).empty());
 }
 
 void test_app_rejects_bad_data() {
@@ -974,7 +1032,9 @@ void bot_tests() {
     test_pause_for_a_time();
     test_pause_without_end();
     test_app_round_trip();
+    test_app_digest_settings();
     test_app_button_is_refreshed();
+    test_app_upgrade();
     test_app_rejects_bad_data();
     test_app_link_is_limited();
     test_new_user_gets_no_digest_at_once();

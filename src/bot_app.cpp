@@ -28,6 +28,19 @@ constexpr std::int64_t kMaxDaysAhead = 400;
 
 std::string refresh_key(std::int64_t user) { return "app_refresh:" + std::to_string(user); }
 std::string message_key(std::int64_t user) { return "app_message:" + std::to_string(user); }
+std::string shown_key(std::int64_t user) { return "app_shown:" + std::to_string(user); }
+
+std::string refresh_text(std::int64_t shown_version, std::int64_t version) {
+    if (shown_version == 0) {
+        return "Появилась кнопка «Календарь» под полем ввода. Там весь месяц на одном экране, и можно "
+               "сразу добавить или отметить несколько дедлайнов.";
+    }
+    if (shown_version < version) {
+        return "В «Календаре» появилась кнопка «Сводка»: там можно поменять время или выключить "
+               "сводку на срок.";
+    }
+    return "Календарь обновлён.";
+}
 
 // Numbers come from outside: everything of a wrong type is replaced.
 std::int64_t integer(const json& object, const char* key, std::int64_t fallback) {
@@ -94,8 +107,11 @@ std::string Bot::app_link(std::int64_t user, std::int64_t now) {
             rows.push_back(row);
         }
     }
-    const json data = {{"v", kFormat}, {"t", now},      {"u", names},
-                       {"s", subjects}, {"i", rows}, {"m", hidden}};
+    const User own = store_.user(user);
+    const auto pause = !own.paused ? kDigestOn : own.pause_open ? kDigestOff : own.pause_day;
+    const json data = {{"v", kFormat},  {"t", now},  {"u", names},
+                       {"s", subjects}, {"i", rows}, {"m", hidden},
+                       {"g", {{"t", own.digest_minute}, {"p", pause}}}};
     return app_url_ + "#d=" + base64url(data.dump());
 }
 
@@ -120,14 +136,11 @@ void Bot::refresh_app_buttons(std::int64_t now) {
         Store::Transaction transaction(store_);
         store_.set_state(refresh_key(user), 0);
         if (!app_url_.empty()) {
-            const bool first = store_.state("app_shown:" + std::to_string(user)) == 0;
-            store_.set_state("app_shown:" + std::to_string(user), 1);
+            const auto message = refresh_text(store_.state(shown_key(user)), kAppVersion);
+            store_.set_state(shown_key(user), kAppVersion);
             store_.enqueue("sendMessage",
                            {{"chat_id", user},
-                            {"text", first ? "Появилась кнопка «Календарь» под полем ввода. Там весь "
-                                             "месяц на одном экране, и можно сразу добавить или "
-                                             "отметить несколько дедлайнов."
-                                           : "Календарь обновлён."},
+                            {"text", message},
                             {"disable_notification", true},
                             {"reply_markup", app_keyboard(user, now)}},
                            now, message_key(user));
@@ -202,7 +215,7 @@ std::string Bot::save_from_app(Context& c, const json& change, bool is_new, Item
 void Bot::on_app_data(Context& c, const std::string& data) {
     const json changes = json::parse(data, nullptr, false);
     const std::int64_t today = msk::day_of(c.now);
-    std::string added, changed, done, deleted, failed;
+    std::string added, changed, done, deleted, digest, failed;
     const auto line = [&](std::string& section, const Item& item) {
         section += "\n• " + due_short(item, today) + "  " + item_name(item);
     };
@@ -219,6 +232,16 @@ void Bot::on_app_data(Context& c, const std::string& data) {
                 } else {
                     failed += "\n• " + (item.subject.empty() ? "" : item.subject + ": ") + problem;
                 }
+            }
+        }
+        if (changes.contains("g")) {
+            const json& settings = changes.at("g");
+            const bool good = settings.is_object() &&
+                              set_digest(c.user, integer(settings, "t", -1), integer(settings, "p", -2), c.now);
+            if (good) {
+                digest = "\n• " + digest_status(store_.user(c.user));
+            } else {
+                failed += "\n• Непонятные настройки сводки.";
             }
         }
         for (const char* action : {"done", "del"}) {
@@ -247,6 +270,7 @@ void Bot::on_app_data(Context& c, const std::string& data) {
                                                                    {"Изменено", &changed},
                                                                    {"Готово", &done},
                                                                    {"Удалено", &deleted},
+                                                                   {"Настройки", &digest},
                                                                    {"Не получилось", &failed}};
     for (const auto& [title, lines] : sections) {
         if (lines->empty()) continue;
@@ -261,6 +285,7 @@ void Bot::on_app_data(Context& c, const std::string& data) {
 
     // This message brings the new button itself.
     store_.set_state(refresh_key(c.user), 0);
+    store_.set_state(shown_key(c.user), kAppVersion);
     forget_app_message(c.user, c.now);
     json request = {{"chat_id", c.user}, {"text", message}};
     if (!app_url_.empty()) request["reply_markup"] = app_keyboard(c.user, c.now);
