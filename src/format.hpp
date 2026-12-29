@@ -24,6 +24,16 @@ std::string due_short(const Item& item, std::int64_t today);
 // Матан: контрольная, интегралы (общий)
 std::string item_name(const Item& item);
 
+// Moments offered for a separate reminder, in minutes before the due time.
+// An item without time is due at the end of the day.
+std::vector<int> ping_choices(bool has_time);
+std::string ping_name(int before);
+std::int64_t ping_time(const Item& item, int before);
+// The closest choice after the item has got or lost its time.
+int convert_ping(int before, bool has_time);
+// 1 день | 3 ч | 2 ч 10 мин
+std::string time_left(std::int64_t seconds);
+
 std::string list_text(const std::string& title, const std::vector<Item>& items, std::size_t first,
                       std::size_t count, std::int64_t now);
 // `items` are the unfinished items of one user, sorted by due date.

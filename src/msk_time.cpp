@@ -69,6 +69,11 @@ std::string day_long(std::int64_t day) {
            " " + kMonthsGenitive[month_of(day) % 12];
 }
 
+std::string iso_date(std::int64_t day) {
+    const int month = month_of(day);
+    return std::to_string(month / 12) + two_numbers("-%02d-%02d", month % 12 + 1, day_of_month(day));
+}
+
 std::string month_title(int month) {
     return std::string(kMonths[month % 12]) + " " + std::to_string(month / 12);
 }

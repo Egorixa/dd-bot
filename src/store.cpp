@@ -114,10 +114,32 @@ void Store::migrate() {
         Statement s(db_.get(), "PRAGMA user_version");
         if (s.step()) version = s.number(0);
     }
-    if (version > 1) throw StoreError("database: created by a newer version of the bot");
-    if (version == 1) return;
+    if (version > 2) throw StoreError("database: created by a newer version of the bot");
+    if (version == 2) return;
 
     Transaction transaction(*this);
+    if (version < 1) create_tables();
+    exec(R"sql(
+        CREATE TABLE pings (
+            item_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            before  INTEGER NOT NULL,
+            at      INTEGER NOT NULL,
+            sent    INTEGER NOT NULL,
+            PRIMARY KEY (item_id, user_id, before),
+            FOREIGN KEY (item_id, user_id) REFERENCES assignees(item_id, user_id)
+                ON DELETE CASCADE
+        ) WITHOUT ROWID;
+        CREATE TABLE state (
+            key   TEXT PRIMARY KEY,
+            value INTEGER NOT NULL
+        ) WITHOUT ROWID;
+        PRAGMA user_version = 2;
+    )sql");
+    transaction.commit();
+}
+
+void Store::create_tables() {
     exec(R"sql(
         CREATE TABLE users (
             id              INTEGER PRIMARY KEY,
@@ -160,9 +182,7 @@ void Store::migrate() {
             update_id INTEGER PRIMARY KEY,
             at        INTEGER NOT NULL
         );
-        PRAGMA user_version = 1;
     )sql");
-    transaction.commit();
 }
 
 Store::Transaction::Transaction(Store& store) : store_(store) { store_.exec("BEGIN IMMEDIATE"); }
@@ -328,6 +348,59 @@ std::vector<std::pair<std::int64_t, std::string>> Store::recent_subjects(std::in
     return subjects;
 }
 
+void Store::save_ping(const Ping& ping) {
+    Statement(db_.get(),
+              "INSERT OR REPLACE INTO pings (item_id, user_id, before, at, sent) "
+              "VALUES (?, ?, ?, ?, ?)",
+              ping.item, ping.user, ping.before, ping.at, ping.sent)
+        .run();
+}
+
+void Store::drop_ping(std::int64_t item, std::int64_t user, int before) {
+    Statement(db_.get(), "DELETE FROM pings WHERE item_id = ? AND user_id = ? AND before = ?", item,
+              user, before)
+        .run();
+}
+
+std::vector<Ping> Store::pings(std::int64_t item) {
+    std::vector<Ping> pings;
+    Statement s(db_.get(),
+                "SELECT user_id, before, at, sent FROM pings WHERE item_id = ? "
+                "ORDER BY user_id, before DESC",
+                item);
+    while (s.step()) {
+        pings.push_back({item, s.number(0), static_cast<int>(s.number(1)), s.number(2),
+                         s.number(3) != 0});
+    }
+    return pings;
+}
+
+namespace {
+
+constexpr const char* kActivePings =
+    " FROM pings JOIN assignees USING (item_id, user_id) JOIN items ON items.id = item_id "
+    "WHERE NOT sent AND done_at IS NULL AND deleted_at IS NULL ";
+
+}  // namespace
+
+std::vector<Ping> Store::due_pings(std::int64_t now) {
+    std::vector<Ping> pings;
+    Statement s(db_.get(),
+                std::string("SELECT item_id, user_id, before, at") + kActivePings +
+                    "AND at <= ? ORDER BY at",
+                now);
+    while (s.step()) {
+        pings.push_back({s.number(0), s.number(1), static_cast<int>(s.number(2)), s.number(3), false});
+    }
+    return pings;
+}
+
+std::optional<std::int64_t> Store::next_ping_time() {
+    Statement s(db_.get(), std::string("SELECT at") + kActivePings + "ORDER BY at LIMIT 1");
+    if (!s.step()) return std::nullopt;
+    return s.number(0);
+}
+
 std::optional<Draft> Store::draft(std::int64_t user) {
     Statement s(db_.get(), "SELECT id, data FROM drafts WHERE user_id = ?", user);
     if (!s.step()) return std::nullopt;
@@ -372,4 +445,31 @@ std::optional<Outgoing> Store::next_outgoing(std::int64_t now) {
 
 void Store::drop_outgoing(std::int64_t id) {
     Statement(db_.get(), "DELETE FROM outbox WHERE id = ?", id).run();
+}
+
+std::int64_t Store::state(const std::string& key) {
+    Statement s(db_.get(), "SELECT value FROM state WHERE key = ?", key);
+    return s.step() ? s.number(0) : 0;
+}
+
+void Store::set_state(const std::string& key, std::int64_t value) {
+    Statement(db_.get(), "INSERT OR REPLACE INTO state (key, value) VALUES (?, ?)", key, value).run();
+}
+
+void Store::copy_to(const std::string& path) {
+    Statement(db_.get(), "VACUUM INTO ?", path).run();
+}
+
+bool Store::is_healthy(const std::string& path) {
+    sqlite3* db = nullptr;
+    const int code = sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr);
+    const std::unique_ptr<sqlite3, Closer> closer(db);
+    if (code != SQLITE_OK) return false;
+    try {
+        Statement check(db, "PRAGMA integrity_check");
+        Statement users(db, "SELECT count(*) FROM users");
+        return check.step() && check.text(0) == "ok" && users.step();
+    } catch (const StoreError&) {
+        return false;
+    }
 }

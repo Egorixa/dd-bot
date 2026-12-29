@@ -38,6 +38,15 @@ struct Item {
     std::vector<Assignee> assignees;
 };
 
+// A separate reminder about an item, set by a user for themselves.
+struct Ping {
+    std::int64_t item = 0;
+    std::int64_t user = 0;
+    int before = 0;       // minutes before the due time
+    std::int64_t at = 0;  // when to send, UTC
+    bool sent = false;
+};
+
 // An unfinished "add" or "edit" dialog. One per user.
 struct Draft {
     std::int64_t id = 0;
@@ -102,6 +111,13 @@ public:
     // Recently used subjects the user can see: id of the latest item and the subject.
     std::vector<std::pair<std::int64_t, std::string>> recent_subjects(std::int64_t user, int limit);
 
+    void save_ping(const Ping& ping);
+    void drop_ping(std::int64_t item, std::int64_t user, int before);
+    std::vector<Ping> pings(std::int64_t item);
+    // Unsent reminders whose time has come, except for finished and deleted items.
+    std::vector<Ping> due_pings(std::int64_t now);
+    std::optional<std::int64_t> next_ping_time();
+
     std::optional<Draft> draft(std::int64_t user);
     std::int64_t new_draft(std::int64_t user, const Draft& draft);
     void save_draft(std::int64_t user, const Draft& draft);
@@ -115,6 +131,14 @@ public:
     std::optional<Outgoing> next_outgoing(std::int64_t now);
     void drop_outgoing(std::int64_t id);
 
+    // Small facts that must survive a restart. 0 if not set.
+    std::int64_t state(const std::string& key);
+    void set_state(const std::string& key, std::int64_t value);
+
+    // Writes a complete copy of the database to a new file.
+    void copy_to(const std::string& path);
+    static bool is_healthy(const std::string& path);
+
 private:
     struct Closer {
         void operator()(sqlite3* db) const;
@@ -122,6 +146,7 @@ private:
 
     void exec(const char* sql);
     void migrate();
+    void create_tables();
     std::vector<Item> load_items(const std::string& where, std::int64_t user, std::int64_t now);
     std::vector<Assignee> load_assignees(std::int64_t item);
 

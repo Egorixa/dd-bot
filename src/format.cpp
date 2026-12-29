@@ -99,6 +99,43 @@ std::string item_name(const Item& item) {
     return text;
 }
 
+std::vector<int> ping_choices(bool has_time) {
+    if (has_time) return {24 * 60, 3 * 60, 60};
+    return {28 * 60, 6 * 60};
+}
+
+std::string ping_name(int before) {
+    switch (before) {
+        case 24 * 60: return "за день";
+        case 3 * 60: return "за 3 часа";
+        case 60: return "за час";
+        case 28 * 60: return "накануне в 20:00";
+        case 6 * 60: return "в тот же день в 18:00";
+        default: return "за " + time_left(before * 60);
+    }
+}
+
+std::int64_t ping_time(const Item& item, int before) {
+    const std::int64_t end = item.has_time ? item.due_at : item.due_at + 1;
+    return end - static_cast<std::int64_t>(before) * 60;
+}
+
+int convert_ping(int before, bool has_time) {
+    const bool day_before = before >= 24 * 60;
+    if (has_time) return before == 28 * 60 ? 24 * 60 : before == 6 * 60 ? 3 * 60 : before;
+    return day_before ? 28 * 60 : 6 * 60;
+}
+
+std::string time_left(std::int64_t seconds) {
+    const std::int64_t minutes = (seconds + 59) / 60;
+    if (minutes >= 24 * 60 && minutes % (24 * 60) == 0) return days_count(minutes / (24 * 60));
+    const auto hours = minutes / 60;
+    const auto rest = minutes % 60;
+    std::string text = hours > 0 ? std::to_string(hours) + " ч" : "";
+    if (rest > 0 || hours == 0) text += (hours > 0 ? " " : "") + std::to_string(rest) + " мин";
+    return text;
+}
+
 std::string list_text(const std::string& title, const std::vector<Item>& items, std::size_t first,
                       std::size_t count, std::int64_t now) {
     std::string text = title + "\n";

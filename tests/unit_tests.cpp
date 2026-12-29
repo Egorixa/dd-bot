@@ -7,6 +7,7 @@
 #include "format.hpp"
 #include "msk_time.hpp"
 
+void backup_tests();
 void bot_tests();
 
 namespace {
@@ -78,6 +79,11 @@ void test_texts() {
     CHECK_EQUAL(clean_text("приветы", 6), "привет…");
     CHECK_EQUAL(clean_text("ab cd", 3), "ab…");
     CHECK(utf16_length("aж😀") == 4);
+    CHECK_EQUAL(msk::iso_date(msk::day_of(1799614800) - 11), "2026-12-31");
+    CHECK_EQUAL(time_left(3 * 3600 - 2), "3 ч");
+    CHECK_EQUAL(time_left(59 * 60), "59 мин");
+    CHECK_EQUAL(time_left(25 * 3600), "25 ч");
+    CHECK_EQUAL(time_left(2 * 86400), "2 дня");
 
     const std::map<int, std::string> counts = {{1, "1 день"},    {2, "2 дня"},   {5, "5 дней"},
                                                {11, "11 дней"},  {14, "14 дней"}, {21, "21 день"},
@@ -93,6 +99,7 @@ int main() {
     test_time();
     test_texts();
     bot_tests();
+    backup_tests();
     if (failures == 0) std::cout << "all unit tests passed\n";
     return failures == 0 ? 0 : 1;
 }

@@ -3,6 +3,8 @@
 Usage: integration_test.py <path to ddbot>
 """
 
+import email
+import email.policy
 import json
 import os
 import signal
@@ -22,6 +24,13 @@ BINARY = sys.argv[1]
 TOKEN = "123:test-TOKEN_value"
 FRIEND, STRANGER = 1001, 2002
 SECRET_TEXT = "very private text"
+
+
+def parse_form(content_type, raw):
+    header = f"Content-Type: {content_type}\r\n\r\n".encode()
+    form = email.message_from_bytes(header + raw, policy=email.policy.HTTP)
+    return {part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
+            for part in form.iter_parts()}
 
 
 class QuietServer(ThreadingHTTPServer):
@@ -54,7 +63,11 @@ class FakeTelegram:
 
             def do_POST(self):
                 size = int(self.headers["Content-Length"])
-                params = json.loads(self.rfile.read(size))
+                raw = self.rfile.read(size)
+                if self.headers["Content-Type"].startswith("multipart/"):
+                    params = parse_form(self.headers["Content-Type"], raw)
+                else:
+                    params = json.loads(raw)
                 status, answer = fake.answer(urlparse(self.path).path, params)
                 body = json.dumps(answer).encode()
                 try:
@@ -86,7 +99,7 @@ class FakeTelegram:
                                  "description": "message is not modified"}
                 self.sent.append(params)
                 return 200, {"ok": True, "result": {"message_id": 1}}
-            if method in ("setMyCommands", "answerCallbackQuery"):
+            if method in ("setMyCommands", "answerCallbackQuery", "sendDocument"):
                 return 200, {"ok": True, "result": True}
         return 404, {"ok": False, "error_code": 404, "description": "Not Found"}
 
@@ -305,6 +318,43 @@ def sends_the_digest_once(db):
         assert not api.sent, api.sent  # too late for today
 
 
+def restores_from_the_sent_copy(db):
+    api = FakeTelegram()
+    bot = Bot(api.url, db)
+    wait_for(lambda: api.polls, "database created")
+    bot.stop()
+    with closing(sqlite3.connect(db)) as connection:
+        connection.executescript(f"""
+            INSERT INTO items VALUES (1, 0, 'Алгосы', 'дз 7', 4102444800, 1, {FRIEND}, 0, 0, NULL);
+            INSERT INTO assignees VALUES (1, {FRIEND}, NULL);
+            DELETE FROM state;
+        """)
+    api.calls.clear()
+    bot = Bot(api.url, db)
+    try:
+        wait_for(lambda: any(m == "sendDocument" for m, _ in api.calls), "copy sent")
+    finally:
+        code, log, _ = bot.stop()
+        api.close()
+    assert code == 0 and "failed" not in log, (code, log)
+    form = next(p for m, p in api.calls if m == "sendDocument")
+    assert form["chat_id"] == str(FRIEND).encode(), form["chat_id"]
+    assert form["document"].startswith(b"SQLite format 3"), form["document"][:20]
+
+    restored = db + ".restored"
+    with open(restored, "wb") as file:
+        file.write(form["document"])
+    api = FakeTelegram([message(5, FRIEND, text="/list")])
+    bot = Bot(api.url, restored)
+    try:
+        wait_for(lambda: api.sent, "list from the restored database")
+    finally:
+        code, log, _ = bot.stop()
+        api.close()
+    assert code == 0, (code, log)
+    assert any("Алгосы: дз 7" in m["text"] for m in api.sent), api.sent
+
+
 def main():
     scenarios = [
         replies_only_to_listed_users,
@@ -314,11 +364,15 @@ def main():
         falls_back_to_proxy,
         dialog_survives_a_crash,
         sends_the_digest_once,
+        restores_from_the_sent_copy,
     ]
     failed = 0
     with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(len(scenarios)) as pool:
-        futures = [(s, pool.submit(s, os.path.join(directory, s.__name__ + ".db")))
-                   for s in scenarios]
+        futures = []
+        for scenario in scenarios:  # copies are stored next to the database
+            own = os.path.join(directory, scenario.__name__)
+            os.mkdir(own)
+            futures.append((scenario, pool.submit(scenario, os.path.join(own, "ddbot.db"))))
         for scenario, future in futures:
             try:
                 future.result()

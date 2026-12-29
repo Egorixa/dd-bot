@@ -342,7 +342,8 @@ void test_past_time() {
     // One user on the list: no question about whom to assign.
     CHECK_EQUAL(chat.screen(kEgor).text, "Новый дедлайн\n\nДомашка: Алгосы\nСрок: сегодня 23:59");
     chat.press(kEgor, "Сохранить");
-    CHECK(chat.screen(kEgor).text.find("Ещё раз не напомню") != std::string::npos);
+    CHECK(chat.screen(kEgor).text.find("поставь отдельное напоминание") != std::string::npos);
+    CHECK(chat.has_button(kEgor, "Напомнить отдельно"));
 
     // The dialog was left open and the time has passed.
     chat.type(kEgor, "/add");
@@ -403,7 +404,7 @@ void test_digest() {
     chat.now = at(kMonday, 7, 59) + 59;
     chat.tick();
     CHECK(chat.messages(kEgor) == 0);
-    CHECK(chat.bot.seconds_to_next_digest(chat.now) == 1);
+    CHECK(chat.bot.seconds_to_next_event(chat.now) == 1);
 
     chat.now = at(kMonday, 8);
     chat.tick();
@@ -416,7 +417,7 @@ void test_digest() {
                 "• ср 10.02 10:00  Матан: ЭКЗАМЕН, через 30 дней");
     CHECK_EQUAL(chat.screen(kSasha).text,
                 "Доброе утро! Понедельник, 11 января\n\nЗАВТРА\n• 10:00  Матан: контрольная (общий)");
-    CHECK(chat.bot.seconds_to_next_digest(chat.now) == 24 * 3600);
+    CHECK(chat.bot.seconds_to_next_event(chat.now) == 24 * 3600);
 
     for (int minutes = 1; minutes < 24 * 60; ++minutes) {
         chat.now += 60;
@@ -438,7 +439,7 @@ void test_missed_digest() {
     chat.now = at(kMonday + 1, 22);  // too late, waits for the morning
     chat.tick();
     CHECK(chat.messages(kEgor) == 1);
-    CHECK(chat.bot.seconds_to_next_digest(chat.now) == 10 * 3600);
+    CHECK(chat.bot.seconds_to_next_event(chat.now) == 10 * 3600);
     chat.now = at(kMonday + 2, 8);
     chat.tick();
     CHECK(chat.messages(kEgor) == 2);
@@ -481,6 +482,142 @@ void test_settings() {
     chat.now = at(kMonday + 1, 9);
     chat.tick();
     CHECK(chat.messages(kEgor) == 2);
+}
+
+bool contains(const std::string& text, const std::string& part) {
+    return text.find(part) != std::string::npos;
+}
+
+void test_pings() {
+    Chat chat;
+    chat.type(kSasha, "/start");
+    chat.add(kEgor, "Контрольная", "Матан", "", kMonday + 3, "18:00", "Обоим");
+    const auto sasha_messages = chat.messages(kSasha);
+    chat.press(kEgor, "Напомнить отдельно");
+    chat.press(kEgor, "за день");
+    CHECK(chat.toast == "Напомню за день");
+    chat.press(kEgor, "за 3 часа");
+    chat.press(kEgor, "за час");
+    chat.press(kEgor, "✅ за час");
+    CHECK(chat.toast == "Не напомню");
+    CHECK(contains(chat.screen(kEgor).text, "Напомню: за день, за 3 часа\n"));
+    chat.press(kEgor, "‹ Назад");
+    CHECK(contains(chat.screen(kEgor).text, "Напомню: за день, за 3 часа"));
+
+    // Every minute until the due time, without digests.
+    for (const auto user : {kEgor, kSasha}) {
+        User settings = chat.store.user(user);
+        settings.paused = true;
+        chat.store.save_user(settings);
+    }
+    const auto start = chat.messages(kEgor);
+    std::vector<std::int64_t> times;
+    std::vector<std::string> texts;
+    while (chat.now < at(kMonday + 3, 19)) {
+        const auto before = chat.messages(kEgor);
+        const auto wait = chat.bot.seconds_to_next_event(chat.now);
+        chat.tick();
+        if (chat.messages(kEgor) > before) {
+            CHECK(wait == 0);
+            times.push_back(chat.now);
+            texts.push_back(chat.screen(kEgor).text);
+        }
+        chat.now += 60;
+    }
+    CHECK(chat.messages(kEgor) == start + 2);
+    CHECK((times == std::vector<std::int64_t>{at(kMonday + 2, 18), at(kMonday + 3, 15)}));
+    CHECK_EQUAL(texts.at(0),
+                "Напоминаю: до срока 1 день\n\nКонтрольная: Матан\nСрок: завтра 18:00\n"
+                "Кому: обоим\nНапомню: за 3 часа");
+    CHECK_EQUAL(texts.at(1),
+                "Напоминаю: до срока 3 ч\n\nКонтрольная: Матан\nСрок: сегодня 18:00\nКому: обоим");
+    CHECK(chat.messages(kSasha) == sasha_messages);  // reminders are personal
+}
+
+void test_pings_of_finished_items() {
+    Chat chat({kEgor});
+    const auto with_ping = [&](const char* subject) {
+        const auto id =
+            chat.store.add_item(make(Kind::Homework, subject, "", kMonday, 1080, {kEgor}), chat.now);
+        chat.store.save_ping({id, kEgor, 180, at(kMonday, 15), false});
+        return id;
+    };
+    chat.store.set_done(with_ping("Сделано"), kEgor, true, chat.now);
+    chat.store.delete_item(with_ping("Удалено"), chat.now);
+    CHECK(!chat.store.next_ping_time());
+    with_ping("Осталось");
+
+    chat.now = at(kMonday, 15, 50);  // the bot was down at the right moment
+    chat.tick();
+    CHECK(chat.messages(kEgor) == 1);
+    CHECK(contains(chat.screen(kEgor).text, "Напоминаю: до срока 2 ч 10 мин\n\nДомашка: Осталось"));
+    chat.press(kEgor, "✅ Готово");
+    CHECK_EQUAL(chat.screen(kEgor).text, "Дедлайнов нет.");
+
+    with_ping("Опоздал");
+    chat.now = at(kMonday, 18, 5);  // the due time has passed as well
+    chat.tick();
+    CHECK(chat.messages(kEgor) == 1 && !chat.store.next_ping_time());
+}
+
+void test_pings_follow_the_due_time() {
+    Chat chat;
+    chat.type(kSasha, "/start");
+    chat.add(kEgor, "Домашка", "Алгосы", "", kMonday + 5, "18:00", "Обоим");
+    const auto id = chat.store.active_items(kEgor, chat.now).at(0).id;
+    chat.press(kEgor, "Напомнить отдельно");
+    chat.press(kEgor, "за день");
+    chat.press(kEgor, "за час");
+    chat.press(kSasha, "Открыть");
+    chat.press(kSasha, "Напомнить отдельно");
+    chat.press(kSasha, "за 3 часа");
+
+    // Sasha moves the item to tomorrow, 08:30: a day before that has already passed.
+    chat.press(kSasha, "‹ Назад");
+    chat.press(kSasha, "Изменить");
+    chat.press(kSasha, "Срок");
+    chat.press(kSasha, "Завтра");
+    chat.type(kSasha, "8:30");
+    chat.press(kSasha, "Сохранить");
+    CHECK(contains(chat.screen(kEgor).text, "Напомню: за час"));
+    CHECK(!contains(chat.screen(kEgor).text, "за день"));
+    CHECK(contains(chat.screen(kSasha).text, "Напомню: за 3 часа"));
+    CHECK(chat.store.next_ping_time() == at(kMonday + 1, 5, 30));
+
+    // Without time the reminder is moved to the closest suitable moment.
+    chat.type(kEgor, "/list");
+    chat.press(kEgor, "1");
+    chat.press(kEgor, "Изменить");
+    chat.press(kEgor, "Срок");
+    chat.press(kEgor, "Завтра");
+    chat.press(kEgor, "Без времени");
+    chat.press(kEgor, "Кому");
+    chat.press(kEgor, "Мне");
+    chat.press(kEgor, "Сохранить");
+    CHECK(contains(chat.screen(kEgor).text, "Напомню: накануне в 20:00, в тот же день в 18:00"));
+    CHECK(chat.store.next_ping_time() == at(kMonday, 20));
+    CHECK(chat.store.pings(id).size() == 2);  // Sasha has nothing to be reminded of
+}
+
+void test_ping_choices() {
+    Chat chat({kEgor}, at(kMonday, 16));
+    const auto open = [&](int minute) {
+        const auto id =
+            chat.store.add_item(make(Kind::Homework, "Алгосы", "", kMonday, minute, {kEgor}), chat.now);
+        chat.type(kEgor, "/list");
+        chat.press_data(kEgor, chat.screen(kEgor).message_id, "ping:" + std::to_string(id) + ":mine:0");
+        return ":" + std::to_string(id) + ":mine:0";
+    };
+    const auto tail = open(1080);
+    CHECK(chat.has_button(kEgor, "за час") && !chat.has_button(kEgor, "за 3 часа"));
+    chat.press_data(kEgor, chat.screen(kEgor).message_id, "ping180" + tail);
+    CHECK(chat.toast == "Это время уже прошло");
+    chat.press_data(kEgor, chat.screen(kEgor).message_id, "ping7" + tail);
+    CHECK(chat.toast == "Эта кнопка уже не работает");
+    open(990);
+    CHECK(contains(chat.screen(kEgor).text, "напомнить уже не успею"));
+    open(-1);
+    CHECK(chat.has_button(kEgor, "в тот же день в 18:00") && !chat.has_button(kEgor, "накануне в 20:00"));
 }
 
 void test_new_user_gets_no_digest_at_once() {
@@ -553,6 +690,10 @@ void bot_tests() {
     test_missed_digest();
     test_unsent_digest_is_replaced();
     test_settings();
+    test_pings();
+    test_pings_of_finished_items();
+    test_pings_follow_the_due_time();
+    test_ping_choices();
     test_new_user_gets_no_digest_at_once();
     test_long_texts();
     test_updates();

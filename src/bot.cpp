@@ -357,6 +357,12 @@ std::string Bot::card(const Item& item, std::int64_t viewer, std::int64_t now) {
         }
         text += "\nГотово: " + names;
     }
+    std::string reminders;
+    for (const auto& ping : store_.pings(item.id)) {
+        if (ping.user != viewer || ping.sent) continue;
+        reminders += (reminders.empty() ? "" : ", ") + ping_name(ping.before);
+    }
+    if (!reminders.empty()) text += "\nНапомню: " + reminders;
     return text;
 }
 
@@ -370,9 +376,67 @@ void Bot::show_item(Context& c, const Item& item, const std::string& view, std::
         keyboard.push_back(
             row({is_done(item, c.user) ? action("Вернуть в список", "undo") : action("✅ Готово", "done")}));
     }
+    if (is_assigned(item, c.user) && !is_done(item, c.user) && item.due_at > c.now) {
+        keyboard.push_back(row({action("Напомнить отдельно", "ping")}));
+    }
     keyboard.push_back(row({action("Изменить", "edit"), action("Удалить", "del")}));
     keyboard.push_back(row({button("‹ К списку", "list:" + view + ":" + std::to_string(page))}));
     show(c, card(item, c.user, c.now), keyboard);
+}
+
+void Bot::show_pings(Context& c, const Item& item, const std::string& view, std::int64_t page) {
+    const std::string tail =
+        ":" + std::to_string(item.id) + ":" + view + ":" + std::to_string(page);
+    const auto pings = store_.pings(item.id);
+
+    json keyboard = json::array();
+    for (const int before : ping_choices(item.has_time)) {
+        if (ping_time(item, before) <= c.now) continue;
+        const bool on = std::any_of(pings.begin(), pings.end(), [&](const Ping& p) {
+            return p.user == c.user && p.before == before && !p.sent;
+        });
+        keyboard.push_back(row({button((on ? "✅ " : "") + ping_name(before),
+                                       "ping" + std::to_string(before) + tail)}));
+    }
+    const std::string question = keyboard.empty()
+                                     ? "До срока осталось слишком мало, напомнить уже не успею."
+                                     : "Когда напомнить? Можно выбрать несколько.";
+    keyboard.push_back(row({button("‹ Назад", "item" + tail)}));
+    show(c, card(item, c.user, c.now) + "\n\n" + question, keyboard);
+}
+
+void Bot::toggle_ping(Context& c, const Item& item, int before) {
+    const auto choices = ping_choices(item.has_time);
+    const std::int64_t at = ping_time(item, before);
+    if (std::find(choices.begin(), choices.end(), before) == choices.end()) {
+        c.toast = kStaleButton;
+        return;
+    }
+    for (const auto& ping : store_.pings(item.id)) {
+        if (ping.user != c.user || ping.before != before || ping.sent) continue;
+        store_.drop_ping(item.id, c.user, before);
+        c.toast = "Не напомню";
+        return;
+    }
+    if (at <= c.now) {
+        c.toast = "Это время уже прошло";
+        return;
+    }
+    store_.save_ping({item.id, c.user, before, at, false});
+    c.toast = "Напомню " + ping_name(before);
+}
+
+// Reminders follow the due time of the item.
+void Bot::move_pings(const Item& before, const Item& after, std::int64_t now) {
+    if (before.due_at == after.due_at && before.has_time == after.has_time) return;
+    const auto pings = store_.pings(after.id);
+    for (const auto& ping : pings) store_.drop_ping(ping.item, ping.user, ping.before);
+    for (Ping ping : pings) {
+        ping.before = convert_ping(ping.before, after.has_time);
+        ping.at = ping_time(after, ping.before);
+        ping.sent = ping.at <= now;
+        store_.save_ping(ping);
+    }
 }
 
 void Bot::on_item_button(Context& c, const Args& args) {
@@ -389,6 +453,12 @@ void Bot::on_item_button(Context& c, const Args& args) {
 
     if (action == "item") return show_item(c, *item, view, page);
     if (action == "edit") return start_edit(c, *item);
+    if (action.rfind("ping", 0) == 0 && is_assigned(*item, c.user)) {
+        if (const auto before = number(action.substr(4))) {
+            toggle_ping(c, *item, static_cast<int>(*before));
+        }
+        return show_pings(c, *item, view, page);
+    }
     if (action == "done") {
         store_.set_done(item->id, c.user, true, c.now);
         c.toast = "Готово";
@@ -478,6 +548,32 @@ void Bot::on_pause(Context& c, bool paused) {
 }
 
 void Bot::tick(std::int64_t now) {
+    send_digests(now);
+    send_pings(now);
+}
+
+void Bot::send_pings(std::int64_t now) {
+    for (Ping ping : store_.due_pings(now)) {
+        Store::Transaction transaction(store_);
+        ping.sent = true;
+        store_.save_ping(ping);
+        const auto item = store_.item(ping.item);
+        // After a long outage the due time may have passed as well: nothing to remind of.
+        if (item && item->due_at > now && is_allowed(ping.user)) {
+            const std::string tail = ":" + std::to_string(item->id) + ":mine:0";
+            const std::string title =
+                item->has_time ? "Напоминаю: до срока " + time_left(item->due_at - now)
+                               : "Напоминаю о дедлайне";
+            send(ping.user, title + "\n\n" + card(*item, ping.user, now),
+                 json::array({row({button("✅ Готово", "done" + tail),
+                                   button("Открыть", "item" + tail)})}),
+                 now);
+        }
+        transaction.commit();
+    }
+}
+
+void Bot::send_digests(std::int64_t now) {
     const std::int64_t today = msk::day_of(now);
     const int minute = msk::minute_of(now);
     for (const auto id : users_) {
@@ -496,9 +592,12 @@ void Bot::tick(std::int64_t now) {
     }
 }
 
-std::int64_t Bot::seconds_to_next_digest(std::int64_t now) {
+std::int64_t Bot::seconds_to_next_event(std::int64_t now) {
     const std::int64_t today = msk::day_of(now);
     std::int64_t result = 24 * 3600;
+    if (const auto ping = store_.next_ping_time()) {
+        result = std::clamp<std::int64_t>(*ping - now, 0, result);
+    }
     for (const auto id : users_) {
         const User user = store_.user(id);
         if (user.paused) continue;
@@ -756,6 +855,7 @@ void Bot::save(Context& c, Draft& draft) {
             return show(c, "Ничего не изменилось.", main_keyboard());
         }
         store_.update_item(item, c.now);
+        move_pings(*old, item, c.now);
         title = "Изменил";
     } else {
         if (item.due_at <= c.now) {
@@ -788,7 +888,13 @@ void Bot::save(Context& c, Draft& draft) {
     const std::int64_t today = msk::day_of(c.now);
     if (is_assigned(item, c.user) && item.due_at > c.now && msk::day_of(item.due_at) == today &&
         store_.user(c.user).digest_last_day >= today) {
-        text += "\n\nСрок сегодня, а сводка уже была. Ещё раз не напомню.";
+        text += "\n\nСрок сегодня, а сводка уже была. Чтобы не забыть, поставь отдельное напоминание.";
     }
-    show(c, text, main_keyboard());
+    json keyboard = main_keyboard();
+    if (is_assigned(item, c.user) && !is_done(item, c.user) && item.due_at > c.now) {
+        keyboard.insert(keyboard.begin(),
+                        row({button("Напомнить отдельно",
+                                    "ping:" + std::to_string(item.id) + ":mine:0")}));
+    }
+    show(c, text, keyboard);
 }

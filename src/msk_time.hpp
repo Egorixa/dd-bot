@@ -21,5 +21,6 @@ std::string clock(int minute);                  // 08:00
 std::string day_short(std::int64_t day);        // пт 15.01
 std::string day_long(std::int64_t day);         // Пятница, 15 января
 std::string month_title(int month);             // Январь 2027
+std::string iso_date(std::int64_t day);         // 2027-01-15
 
 }  // namespace msk

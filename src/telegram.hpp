@@ -35,11 +35,18 @@ public:
     // Calls a Bot API method and returns its "result".
     nlohmann::json call(const std::string& method, const nlohmann::json& params, long timeout_s);
 
+    // The same, but the parameter `file_field` holds a path, and the file itself is sent.
+    nlohmann::json upload(const std::string& method, const nlohmann::json& params,
+                          const std::string& file_field, long timeout_s);
+
     // Switches between the direct route and the proxy. Returns false if there is no proxy.
     bool switch_route();
     bool via_proxy() const { return via_proxy_; }
 
 private:
+    void prepare(const std::string& url, std::string& body, long timeout_s);
+    nlohmann::json perform(const std::string& body);
+
     struct CurlDeleter {
         void operator()(CURL* handle) const { curl_easy_cleanup(handle); }
     };

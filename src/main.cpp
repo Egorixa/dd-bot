@@ -4,11 +4,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <iostream>
 #include <set>
 #include <string>
 #include <thread>
 
+#include "backup.hpp"
 #include "bot.hpp"
 #include "config.hpp"
 #include "store.hpp"
@@ -19,6 +21,7 @@ namespace {
 constexpr int kExitConfig = 78;  // EX_CONFIG: restarting will not help
 constexpr int kPollSeconds = 50;
 constexpr int kRequestSeconds = 20;
+constexpr int kUploadSeconds = 60;
 constexpr int kMaxBackoff = 60;
 constexpr std::size_t kMaxStrangersLogged = 20;
 
@@ -54,7 +57,14 @@ bool is_harmless(const ApiError& e, const std::string& method) {
 void send_queued(Telegram& telegram, Store& store) {
     while (const auto request = store.next_outgoing(std::time(nullptr))) {
         try {
-            telegram.call(request->method, request->params, kRequestSeconds);
+            if (request->method == "sendDocument") {
+                // An old copy may have been removed while Telegram was unavailable.
+                if (std::filesystem::exists(request->params.at("document").get<std::string>())) {
+                    telegram.upload(request->method, request->params, "document", kUploadSeconds);
+                }
+            } else {
+                telegram.call(request->method, request->params, kRequestSeconds);
+            }
         } catch (const ApiError& e) {
             if (is_temporary(e) || is_fatal(e)) throw;
             if (!is_harmless(e, request->method)) {
@@ -69,6 +79,9 @@ int run(const Config& config) {
     Telegram telegram(config, g_stop);
     Store store(config.db_path);
     Bot bot(store, config.allowed_ids, std::time(nullptr));
+    // The first user on the list is the owner.
+    Backup backup(store, std::filesystem::path(config.db_path).parent_path() / "backup",
+                  config.allowed_ids.empty() ? 0 : config.allowed_ids.front());
     std::set<std::int64_t> strangers;
     std::int64_t offset = 0;
     int backoff = 1;
@@ -86,11 +99,14 @@ int run(const Config& config) {
     while (!g_stop) {
         try {
             bot.tick(std::time(nullptr));
+            if (const auto error = backup.tick(std::time(nullptr)); !error.empty()) {
+                log_warning(error);
+            }
             send_queued(telegram, store);
 
-            // Wakes up exactly when the next digest is due.
+            // Wakes up exactly when the next digest or reminder is due.
             const auto wait = std::clamp<std::int64_t>(
-                bot.seconds_to_next_digest(std::time(nullptr)), 1, kPollSeconds);
+                bot.seconds_to_next_event(std::time(nullptr)), 1, kPollSeconds);
             const auto updates = telegram.call("getUpdates",
                                                {{"offset", offset},
                                                 {"timeout", wait},

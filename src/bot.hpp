@@ -23,11 +23,15 @@ public:
     // Handles an update once, even if it is delivered again.
     Handled handle(const nlohmann::json& update, std::int64_t now);
 
-    // Queues the digests that are due.
+    // Queues the digests and reminders that are due.
     void tick(std::int64_t now);
-    std::int64_t seconds_to_next_digest(std::int64_t now);
+    // Time until tick() has something to do.
+    std::int64_t seconds_to_next_event(std::int64_t now);
 
 private:
+    void send_digests(std::int64_t now);
+    void send_pings(std::int64_t now);
+
     // Where the user's action came from.
     struct Context {
         std::int64_t user = 0;
@@ -50,6 +54,9 @@ private:
     void show_list(Context& c, const std::string& view, std::int64_t page);
     void show_item(Context& c, const Item& item, const std::string& view, std::int64_t page);
     void show_settings(Context& c);
+    void show_pings(Context& c, const Item& item, const std::string& view, std::int64_t page);
+    void toggle_ping(Context& c, const Item& item, int before);
+    void move_pings(const Item& before, const Item& after, std::int64_t now);
     void on_item_button(Context& c, const Args& args);
     void on_digest_time(Context& c, int minute);
     void on_pause(Context& c, bool paused);
