@@ -12,6 +12,13 @@ endif()
 option(DDBOT_SANITIZE "Build with address and undefined behaviour sanitizers" OFF)
 
 find_package(CURL REQUIRED)
+find_package(SQLite3 REQUIRED)
+# New versions of CMake have renamed the target.
+if(TARGET SQLite3::SQLite3)
+  set(sqlite_target SQLite3::SQLite3)
+else()
+  set(sqlite_target SQLite::SQLite3)
+endif()
 
 # System package if there is one (Ubuntu: nlohmann-json3-dev), pinned download otherwise.
 find_package(nlohmann_json 3.11 QUIET)
@@ -23,9 +30,10 @@ if(NOT nlohmann_json_FOUND)
   FetchContent_MakeAvailable(json)
 endif()
 
-add_library(ddbot_core STATIC src/bot.cpp src/config.cpp src/telegram.cpp)
+add_library(ddbot_core STATIC 
+  src/bot.cpp src/config.cpp src/format.cpp src/msk_time.cpp src/store.cpp src/telegram.cpp)
 target_include_directories(ddbot_core PUBLIC src)
-target_link_libraries(ddbot_core PUBLIC CURL::libcurl nlohmann_json::nlohmann_json)
+target_link_libraries(ddbot_core PUBLIC CURL::libcurl ${sqlite_target} nlohmann_json::nlohmann_json)
 target_compile_options(ddbot_core PUBLIC -Wall -Wextra -Wpedantic -Wshadow)
 if(DDBOT_SANITIZE)
   target_compile_options(ddbot_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
@@ -36,7 +44,7 @@ add_executable(ddbot src/main.cpp)
 target_link_libraries(ddbot PRIVATE ddbot_core)
 
 enable_testing()
-add_executable(unit_tests tests/unit_tests.cpp)
+add_executable(unit_tests tests/unit_tests.cpp tests/bot_tests.cpp)
 target_link_libraries(unit_tests PRIVATE ddbot_core)
 add_test(NAME unit COMMAND unit_tests)
 

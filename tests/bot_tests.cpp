@@ -1,0 +1,559 @@
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "bot.hpp"
+#include "check.hpp"
+#include "format.hpp"
+#include "msk_time.hpp"
+
+using nlohmann::json;
+
+namespace {
+
+constexpr std::int64_t kEgor = 101, kSasha = 202, kStranger = 303;
+// Monday, 11 January 2027 in Moscow.
+const std::int64_t kMonday = msk::day_of(1799614800);
+
+std::int64_t at(std::int64_t day, int hour, int minute = 0) {
+    return msk::to_utc(day, hour * 60 + minute);
+}
+
+// What a person sees: messages with buttons that can be edited.
+struct Screen {
+    std::int64_t message_id = 0;
+    std::string text;
+    json keyboard = json::array();
+};
+
+class Chat {
+public:
+    explicit Chat(std::vector<std::int64_t> users = {kEgor, kSasha}, std::int64_t start = at(kMonday, 9))
+        : now(start), store(":memory:"), bot(store, users, now) {
+        deliver();
+    }
+
+    void type(std::int64_t user, const std::string& text) {
+        handle({{"update_id", ++update_},
+                {"message",
+                 {{"from", {{"id", user}, {"first_name", user == kEgor ? "Егор" : "Саша"}}},
+                  {"chat", {{"id", user}, {"type", "private"}}},
+                  {"text", text}}}});
+    }
+
+    // Presses the button with this text on the last message.
+    void press(std::int64_t user, const std::string& text) {
+        const auto data = find(screen(user), text);
+        if (!data) {
+            check(false, ("no button: " + text + " under: " + screen(user).text).c_str(), "chat", 0);
+            return;
+        }
+        press_data(user, screen(user).message_id, *data);
+    }
+
+    void press_data(std::int64_t user, std::int64_t message_id, const std::string& data) {
+        handle({{"update_id", ++update_},
+                {"callback_query",
+                 {{"id", "q"},
+                  {"from", {{"id", user}, {"first_name", user == kEgor ? "Егор" : "Саша"}}},
+                  {"message", {{"message_id", message_id}, {"chat", {{"id", user}, {"type", "private"}}}}},
+                  {"data", data}}}});
+    }
+
+    void tick() {
+        bot.tick(now);
+        deliver();
+    }
+
+    void handle(const json& update) {
+        last_update = update;
+        toast.clear();
+        last = bot.handle(update, now);
+        deliver();
+    }
+
+    // The most recent message of the user's chat.
+    Screen& screen(std::int64_t user) {
+        auto& all = chats[user];
+        if (all.empty()) all.emplace_back();
+        return all.back();
+    }
+    std::size_t messages(std::int64_t user) { return chats[user].size(); }
+    bool has_button(std::int64_t user, const std::string& text) {
+        return find(screen(user), text).has_value();
+    }
+
+    static std::optional<std::string> find(const Screen& screen, const std::string& text) {
+        for (const auto& line : screen.keyboard) {
+            for (const auto& b : line) {
+                if (b.at("text") == text) return b.at("callback_data").get<std::string>();
+            }
+        }
+        return std::nullopt;
+    }
+
+    // Adds an item through the dialog. Every argument is a button or a text.
+    void add(std::int64_t user, const std::string& kind, const std::string& subject,
+             const std::string& title, std::int64_t day, const std::string& time,
+             const std::string& who) {
+        type(user, "/add");
+        press(user, kind);
+        type(user, subject);
+        title.empty() ? press(user, "Пропустить") : type(user, title);
+        const auto draft = store.draft(user);
+        press_data(user, screen(user).message_id,
+                   "w:" + std::to_string(draft->id) + ":day:" + std::to_string(day));
+        time.empty() ? press(user, "Без времени") : type(user, time);
+        press(user, who);
+        press(user, "Сохранить");
+    }
+
+    std::int64_t now;
+    Store store;
+    Bot bot;
+    std::map<std::int64_t, std::vector<Screen>> chats;
+    std::string toast;
+    Bot::Handled last;
+    json last_update;
+
+private:
+    // Plays Telegram: applies the queued requests and checks its limits.
+    void deliver() {
+        while (const auto request = store.next_outgoing(now)) {
+            const json& p = request->params;
+            if (request->method == "sendMessage" || request->method == "editMessageText") {
+                const auto text = p.at("text").get<std::string>();
+                CHECK(!text.empty() && utf16_length(text) <= 4096);
+                const json& keyboard = p.at("reply_markup").at("inline_keyboard");
+                check_keyboard(keyboard);
+                auto& chat = chats[p.at("chat_id").get<std::int64_t>()];
+                if (request->method == "sendMessage") {
+                    chat.push_back({++message_id_, text, keyboard});
+                } else {
+                    bool found = false;
+                    for (auto& screen : chat) {
+                        if (screen.message_id != p.at("message_id")) continue;
+                        screen.text = text;
+                        screen.keyboard = keyboard;
+                        found = true;
+                    }
+                    CHECK(found);
+                }
+            } else if (request->method == "editMessageReplyMarkup") {
+                const json& keyboard = p.at("reply_markup").at("inline_keyboard");
+                check_keyboard(keyboard);
+                screen(p.at("chat_id").get<std::int64_t>()).keyboard = keyboard;
+            } else if (request->method == "answerCallbackQuery") {
+                toast = p.value("text", "");
+            } else {
+                CHECK(request->method == "setMyCommands");
+                CHECK(p.at("commands").is_array() && p.at("commands").size() == 3);
+            }
+            store.drop_outgoing(request->id);
+        }
+    }
+
+    static void check_keyboard(const json& keyboard) {
+        CHECK(keyboard.is_array());
+        for (const auto& line : keyboard) {
+            CHECK(line.is_array() && !line.empty() && line.size() <= 8);
+            for (const auto& b : line) {
+                CHECK(!b.at("text").get<std::string>().empty());
+                const auto size = b.at("callback_data").get<std::string>().size();
+                CHECK(size >= 1 && size <= 64);
+            }
+        }
+    }
+
+    std::int64_t update_ = 0;
+    std::int64_t message_id_ = 0;
+};
+
+void test_add_for_both() {
+    Chat chat;
+    chat.type(kSasha, "/start");
+    chat.type(kEgor, "/add");
+    chat.press(kEgor, "Контрольная");
+    CHECK_EQUAL(chat.screen(kEgor).text,
+                "Новый дедлайн\nКонтрольная\n\nКакой предмет? Напиши сообщением.");
+    chat.type(kEgor, "  Матан ");
+    chat.type(kEgor, "интегралы");
+    CHECK(chat.has_button(kEgor, "Январь 2027"));
+    chat.press(kEgor, "Завтра");
+    chat.type(kEgor, "вечером");  // not a time: asks again
+    CHECK(chat.has_button(kEgor, "Без времени"));
+    chat.type(kEgor, "9:30");
+    chat.press(kEgor, "Обоим");
+    CHECK_EQUAL(chat.screen(kEgor).text,
+                "Новый дедлайн\n\nКонтрольная: Матан\nЧто: интегралы\nСрок: завтра 09:30\nКому: обоим");
+    CHECK(chat.messages(kSasha) == 1);  // nothing is sent before saving
+    chat.press(kEgor, "Сохранить");
+    CHECK_EQUAL(chat.screen(kEgor).text,
+                "Добавил\n\nКонтрольная: Матан\nЧто: интегралы\nСрок: завтра 09:30\nКому: обоим");
+    CHECK_EQUAL(chat.screen(kSasha).text,
+                "Новый дедлайн\n\nКонтрольная: Матан\nЧто: интегралы\nСрок: завтра 09:30\n"
+                "Кому: обоим\nОт кого: Егор");
+
+    // "Done" is personal.
+    chat.press(kSasha, "Открыть");
+    chat.press(kSasha, "✅ Готово");
+    CHECK(chat.toast == "Готово");
+    CHECK_EQUAL(chat.screen(kSasha).text, "Дедлайнов нет.");
+    chat.type(kEgor, "/list");
+    CHECK_EQUAL(chat.screen(kEgor).text,
+                "Твои дедлайны\n\n1. завтра 09:30  Матан: контрольная, интегралы (общий)\n\n"
+                "Нажми номер, чтобы отметить или изменить.");
+    chat.press(kEgor, "1");
+    CHECK(chat.screen(kEgor).text.find("Готово: Саша") != std::string::npos);
+}
+
+void test_assign_to_friend() {
+    Chat chat;
+    chat.type(kSasha, "/start");
+    chat.add(kEgor, "Домашка", "Алгосы", "дз 7", kMonday + 2, "23:59", "Саша");
+    CHECK(chat.screen(kSasha).text.find("Кому: тебе\nОт кого: Егор") != std::string::npos);
+
+    chat.type(kEgor, "/list");
+    CHECK_EQUAL(chat.screen(kEgor).text, "Дедлайнов нет.");
+    chat.press(kEgor, "Назначено другим");
+    CHECK(chat.screen(kEgor).text.find("Алгосы: дз 7") != std::string::npos);
+    chat.press(kEgor, "1");
+    CHECK(!chat.has_button(kEgor, "✅ Готово"));  // not his to do
+    chat.press(kEgor, "Удалить");
+    chat.press(kEgor, "Удалить");
+    CHECK(chat.screen(kSasha).text.rfind("Дедлайн удалён", 0) == 0);
+    chat.type(kSasha, "/list");
+    CHECK_EQUAL(chat.screen(kSasha).text, "Дедлайнов нет.");
+}
+
+void test_private_items_are_private() {
+    Chat chat;
+    chat.type(kSasha, "/start");
+    chat.add(kEgor, "Домашка", "Секретный предмет", "", kMonday + 2, "", "Мне");
+    const auto item = chat.store.active_items(kEgor, chat.now).at(0).id;
+    CHECK(chat.messages(kSasha) == 1);
+    for (const char* action : {"item", "edit", "done", "undo", "del", "delete"}) {
+        chat.press_data(kSasha, 1, std::string(action) + ":" + std::to_string(item) + ":mine:0");
+        CHECK(chat.toast == "Этого дедлайна больше нет");
+        CHECK(chat.screen(kSasha).text.find("Секретный") == std::string::npos);
+        chat.type(kSasha, "/start");
+    }
+    CHECK(chat.store.active_items(kEgor, chat.now).size() == 1);
+    chat.type(kSasha, "/add");
+    chat.press(kSasha, "Домашка");
+    CHECK(!chat.has_button(kSasha, "Секретный предмет"));
+}
+
+void test_edit() {
+    Chat chat;
+    chat.type(kSasha, "/start");
+    chat.add(kEgor, "Домашка", "Алгосы", "дз 7", kMonday + 2, "18:00", "Обоим");
+    const auto id = chat.store.active_items(kSasha, chat.now).at(0).id;
+    chat.store.set_done(id, kSasha, true, chat.now);
+
+    chat.type(kEgor, "/list");
+    chat.press(kEgor, "1");
+    chat.press(kEgor, "Изменить");
+    chat.press(kEgor, "Срок");
+    chat.press(kEgor, "Завтра");
+    chat.press(kEgor, "20:00");  // returns to the summary, does not ask the rest
+    CHECK(chat.has_button(kEgor, "Сохранить"));
+    chat.press(kEgor, "Что");
+    chat.type(kEgor, "дз 8");
+    chat.press(kEgor, "Сохранить");
+    CHECK(chat.screen(kEgor).text.rfind("Изменил", 0) == 0);
+    CHECK(chat.screen(kSasha).text.rfind("Дедлайн изменён", 0) == 0);
+    const auto item = *chat.store.item(id);
+    CHECK(item.title == "дз 8" && item.due_at == at(kMonday + 1, 20));
+    CHECK(item.assignees.size() == 2 && item.assignees[1].done);  // Sasha's mark is kept
+
+    // Taking the item away from Sasha.
+    const auto before = chat.messages(kSasha);
+    chat.type(kEgor, "/list");
+    chat.press(kEgor, "1");
+    chat.press(kEgor, "Изменить");
+    chat.press(kEgor, "Кому");
+    chat.press(kEgor, "Мне");
+    chat.press(kEgor, "Сохранить");
+    CHECK(chat.messages(kSasha) == before + 1);
+    CHECK(chat.screen(kSasha).text.rfind("Этот дедлайн больше не на тебе", 0) == 0);
+
+    // Saving without changes bothers nobody.
+    chat.type(kEgor, "/list");
+    chat.press(kEgor, "1");
+    chat.press(kEgor, "Изменить");
+    chat.press(kEgor, "Сохранить");
+    CHECK_EQUAL(chat.screen(kEgor).text, "Ничего не изменилось.");
+    CHECK(chat.messages(kSasha) == before + 1);
+}
+
+void test_edit_of_deleted_item() {
+    Chat chat;
+    chat.type(kSasha, "/start");
+    chat.add(kEgor, "Домашка", "Алгосы", "", kMonday + 2, "", "Обоим");
+    chat.type(kSasha, "/list");
+    chat.press(kSasha, "1");
+    chat.press(kSasha, "Изменить");
+    chat.store.delete_item(1, chat.now);
+    chat.press(kSasha, "Сохранить");
+    CHECK_EQUAL(chat.screen(kSasha).text, "Этот дедлайн уже удалили.");
+}
+
+void test_old_buttons() {
+    Chat chat;
+    chat.type(kEgor, "/add");
+    const auto old = *Chat::find(chat.screen(kEgor), "Домашка");
+    const auto message = chat.screen(kEgor).message_id;
+    chat.type(kEgor, "/add");
+    chat.press_data(kEgor, message, old);  // from the abandoned dialog
+    CHECK(chat.toast == "Эта кнопка уже не работает");
+    CHECK(chat.store.draft(kEgor)->step == "kind");
+
+    const auto kind = *Chat::find(chat.screen(kEgor), "Домашка");
+    chat.press(kEgor, "Домашка");
+    chat.press_data(kEgor, chat.screen(kEgor).message_id, kind);  // a step that has passed
+    CHECK(chat.toast == "Эта кнопка уже не работает");
+    CHECK(chat.store.draft(kEgor)->step == "subject");
+
+    chat.press(kEgor, "Отмена");
+    CHECK(!chat.store.draft(kEgor));
+    for (const char* junk : {"", ":", "w:", "w:1", "w:x:y", "item:1", "item:a:b:c", "list:mine",
+                             "list:x:99999", "digest:-5", "digest:99999", "what:1:mine:0"}) {
+        chat.press_data(kEgor, chat.screen(kEgor).message_id, junk);
+        CHECK(!chat.last.malformed);
+    }
+}
+
+void test_past_time() {
+    Chat chat({kEgor}, at(kMonday, 15));
+    chat.type(kEgor, "/add");
+    chat.press(kEgor, "Домашка");
+    chat.type(kEgor, "Алгосы");
+    chat.press(kEgor, "Пропустить");
+    CHECK(!chat.has_button(kEgor, "10"));  // yesterday
+    CHECK(chat.has_button(kEgor, "11"));
+    chat.press(kEgor, "Сегодня");
+    chat.press(kEgor, "12:00");
+    CHECK(chat.toast == "Это время уже прошло");
+    chat.type(kEgor, "14:59");
+    CHECK(chat.store.draft(kEgor)->step == "time");
+    chat.press(kEgor, "23:59");
+    // One user on the list: no question about whom to assign.
+    CHECK_EQUAL(chat.screen(kEgor).text, "Новый дедлайн\n\nДомашка: Алгосы\nСрок: сегодня 23:59");
+    chat.press(kEgor, "Сохранить");
+    CHECK(chat.screen(kEgor).text.find("Ещё раз не напомню") != std::string::npos);
+
+    // The dialog was left open and the time has passed.
+    chat.type(kEgor, "/add");
+    chat.press(kEgor, "Экзамен");
+    chat.press(kEgor, "Алгосы");
+    chat.press(kEgor, "Пропустить");
+    chat.press(kEgor, "Сегодня");
+    chat.press(kEgor, "18:00");
+    chat.now = at(kMonday, 19);
+    chat.press(kEgor, "Сохранить");
+    CHECK(chat.toast == "Этот срок уже прошёл");
+    CHECK(chat.store.active_items(kEgor, chat.now).size() == 1);
+}
+
+void test_calendar() {
+    Chat chat;
+    chat.type(kEgor, "/add");
+    chat.press(kEgor, "Экзамен");
+    chat.type(kEgor, "Матан");
+    chat.press(kEgor, "Пропустить");
+    CHECK(!chat.has_button(kEgor, "‹"));  // no way back to the past
+    chat.press(kEgor, "›");
+    CHECK(chat.has_button(kEgor, "Февраль 2027") && chat.has_button(kEgor, "28"));
+    CHECK(!chat.has_button(kEgor, "29"));
+    for (int i = 0; i < 11; ++i) chat.press(kEgor, "›");
+    CHECK(chat.has_button(kEgor, "Январь 2028") && !chat.has_button(kEgor, "›"));
+    chat.press(kEgor, "31");
+    CHECK(chat.screen(kEgor).text.find("Дата: пн 31.01") != std::string::npos);
+}
+
+Item make(Kind kind, const std::string& subject, const std::string& title, std::int64_t day,
+          int minute, std::vector<std::int64_t> users) {
+    Item item;
+    item.kind = kind;
+    item.subject = subject;
+    item.title = title;
+    item.has_time = minute >= 0;
+    item.due_at = minute >= 0 ? msk::to_utc(day, minute) : msk::to_utc(day + 1, 0) - 1;
+    item.creator = users.front();
+    for (const auto user : users) item.assignees.push_back({user, false});
+    return item;
+}
+
+void test_digest() {
+    Chat chat({kEgor, kSasha}, at(kMonday - 1, 12));
+    const auto add = [&](const Item& item) { chat.store.add_item(item, chat.now); };
+    add(make(Kind::Homework, "Физра", "справка", kMonday - 2, 1080, {kEgor}));
+    add(make(Kind::Test, "История", "", kMonday - 2, 600, {kEgor}));  // past test: not shown
+    add(make(Kind::Homework, "Алгосы", "дз 7", kMonday, 1439, {kEgor}));
+    add(make(Kind::Homework, "Английский", "", kMonday, -1, {kEgor}));
+    add(make(Kind::Test, "Матан", "", kMonday + 1, 600, {kEgor, kSasha}));
+    add(make(Kind::Homework, "Линал", "дз 3", kMonday + 4, -1, {kEgor}));
+    add(make(Kind::Homework, "Линал", "дз 4", kMonday + 14, -1, {kEgor}));
+    add(make(Kind::Homework, "Линал", "дз 5", kMonday + 15, -1, {kEgor}));  // too far
+    add(make(Kind::Exam, "Матан", "", kMonday + 30, 600, {kEgor}));
+    add(make(Kind::Exam, "Линал", "", kMonday + 31, 600, {kEgor}));  // too far
+
+    chat.now = at(kMonday, 7, 59) + 59;
+    chat.tick();
+    CHECK(chat.messages(kEgor) == 0);
+    CHECK(chat.bot.seconds_to_next_digest(chat.now) == 1);
+
+    chat.now = at(kMonday, 8);
+    chat.tick();
+    CHECK_EQUAL(chat.screen(kEgor).text,
+                "Доброе утро! Понедельник, 11 января\n\n"
+                "ПРОСРОЧЕНО\n• сб 09.01 18:00  Физра: справка\n\n"
+                "СЕГОДНЯ\n• 23:59  Алгосы: дз 7\n• Английский: домашка\n\n"
+                "ЗАВТРА\n• 10:00  Матан: контрольная (общий)\n\n"
+                "ДАЛЬШЕ\n• пт 15.01  Линал: дз 3\n• пн 25.01  Линал: дз 4\n"
+                "• ср 10.02 10:00  Матан: ЭКЗАМЕН, через 30 дней");
+    CHECK_EQUAL(chat.screen(kSasha).text,
+                "Доброе утро! Понедельник, 11 января\n\nЗАВТРА\n• 10:00  Матан: контрольная (общий)");
+    CHECK(chat.bot.seconds_to_next_digest(chat.now) == 24 * 3600);
+
+    for (int minutes = 1; minutes < 24 * 60; ++minutes) {
+        chat.now += 60;
+        chat.tick();
+    }
+    CHECK(chat.messages(kEgor) == 1 && chat.messages(kSasha) == 1);
+    chat.now += 60;
+    chat.tick();
+    CHECK(chat.messages(kEgor) == 2 && chat.messages(kSasha) == 2);
+}
+
+void test_missed_digest() {
+    Chat chat({kEgor}, at(kMonday - 1, 12));
+    chat.now = at(kMonday, 21, 59);  // the bot was down all day
+    chat.tick();
+    CHECK_EQUAL(chat.screen(kEgor).text, "Понедельник, 11 января\n\nБлижайших дедлайнов нет.");
+    CHECK(chat.messages(kEgor) == 1);
+
+    chat.now = at(kMonday + 1, 22);  // too late, waits for the morning
+    chat.tick();
+    CHECK(chat.messages(kEgor) == 1);
+    CHECK(chat.bot.seconds_to_next_digest(chat.now) == 10 * 3600);
+    chat.now = at(kMonday + 2, 8);
+    chat.tick();
+    CHECK(chat.messages(kEgor) == 2);
+}
+
+void test_unsent_digest_is_replaced() {
+    Store store(":memory:");
+    Bot bot(store, {kEgor}, at(kMonday - 1, 12));
+    store.drop_outgoing(store.next_outgoing(at(kMonday, 8))->id);  // commands
+    bot.tick(at(kMonday, 21));
+    bot.tick(at(kMonday + 1, 8));
+    const auto digest = store.next_outgoing(at(kMonday + 1, 8));
+    CHECK(digest && digest->params.at("text").get<std::string>().find("Вторник") != std::string::npos);
+    store.drop_outgoing(digest->id);
+    CHECK(!store.next_outgoing(at(kMonday + 1, 8)));
+
+    // Nobody needs an answer from the day before.
+    store.enqueue("sendMessage", {{"text", "old"}}, at(kMonday, 8));
+    store.enqueue("sendMessage", {{"text", "new"}}, at(kMonday + 1, 8));
+    CHECK(store.next_outgoing(at(kMonday + 1, 9))->params.at("text") == "new");
+}
+
+void test_settings() {
+    Chat chat({kEgor}, at(kMonday, 7));
+    chat.type(kEgor, "/settings");
+    chat.press(kEgor, "09:00");
+    CHECK(chat.toast == "Сводка будет в 09:00");
+    CHECK(chat.has_button(kEgor, "• 09:00 •"));
+    chat.now = at(kMonday, 8);
+    chat.tick();
+    CHECK(chat.messages(kEgor) == 1);
+    chat.press(kEgor, "Поставить на паузу");
+    chat.now = at(kMonday, 9);
+    chat.tick();
+    CHECK(chat.messages(kEgor) == 1);
+    chat.now = at(kMonday, 15);
+    chat.press(kEgor, "Включить сводку");
+    chat.tick();  // not in the middle of the day
+    CHECK(chat.messages(kEgor) == 1);
+    chat.now = at(kMonday + 1, 9);
+    chat.tick();
+    CHECK(chat.messages(kEgor) == 2);
+}
+
+void test_new_user_gets_no_digest_at_once() {
+    Chat chat({kEgor}, at(kMonday, 14));
+    chat.tick();
+    CHECK(chat.messages(kEgor) == 0);
+    chat.now = at(kMonday + 1, 8);
+    chat.tick();
+    CHECK(chat.messages(kEgor) == 1);
+}
+
+void test_long_texts() {
+    Chat chat({kEgor}, at(kMonday, 7));
+    std::string huge;
+    for (int i = 0; i < 600; ++i) huge += "ж😀 ";
+    chat.type(kEgor, "/add");
+    chat.press(kEgor, "Домашка");
+    chat.type(kEgor, huge);
+    chat.type(kEgor, huge);
+    chat.press(kEgor, "Завтра");
+    chat.press(kEgor, "Без времени");
+    chat.press(kEgor, "Сохранить");
+    const auto item = chat.store.active_items(kEgor, chat.now).at(0);
+    for (int i = 0; i < 40; ++i) chat.store.add_item(item, chat.now);
+
+    // The limits are checked on delivery.
+    chat.type(kEgor, "/list");
+    CHECK(chat.has_button(kEgor, "10") && !chat.has_button(kEgor, "11"));
+    for (int i = 0; i < 4; ++i) chat.press(kEgor, "›");
+    CHECK(chat.has_button(kEgor, "41") && !chat.has_button(kEgor, "›"));
+    chat.now = at(kMonday, 8);
+    chat.tick();
+    CHECK(chat.screen(kEgor).text.find("все в /list") != std::string::npos);
+}
+
+void test_updates() {
+    Chat chat;
+    chat.type(kStranger, "привет");
+    CHECK(chat.last.stranger == kStranger);
+    CHECK(chat.messages(kStranger) == 0);
+    chat.press_data(kStranger, 1, "add");
+    CHECK(chat.last.stranger == kStranger && chat.messages(kStranger) == 0);
+
+    chat.type(kEgor, "/start");
+    chat.handle(json(chat.last_update));  // delivered twice
+    CHECK(chat.messages(kEgor) == 1);
+
+    chat.handle({{"update_id", 900}, {"message", {{"from", json::object()}, {"chat", json::object()}}}});
+    CHECK(chat.last.malformed);
+    chat.handle({{"update_id", 901},
+                 {"message", {{"from", {{"id", kEgor}}}, {"chat", {{"id", -5}, {"type", "group"}}}}}});
+    CHECK(!chat.last.malformed && !chat.last.stranger);
+    chat.handle({{"update_id", 902}, {"poll", {{"id", "x"}}}});
+    CHECK(!chat.last.malformed);
+    CHECK(chat.messages(kEgor) == 1);
+}
+
+}  // namespace
+
+void bot_tests() {
+    test_add_for_both();
+    test_assign_to_friend();
+    test_private_items_are_private();
+    test_edit();
+    test_edit_of_deleted_item();
+    test_old_buttons();
+    test_past_time();
+    test_calendar();
+    test_digest();
+    test_missed_digest();
+    test_unsent_digest_is_replaced();
+    test_settings();
+    test_new_user_gets_no_digest_at_once();
+    test_long_texts();
+    test_updates();
+}

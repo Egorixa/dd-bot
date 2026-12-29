@@ -10,6 +10,7 @@ struct Config {
     std::string token;
     std::string api_base;
     std::string proxy;  // optional, used only when the direct route fails
+    std::string db_path;
     std::vector<std::int64_t> allowed_ids;
 };
 

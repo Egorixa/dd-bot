@@ -33,9 +33,7 @@ public:
     Telegram(const Config& config, const volatile std::sig_atomic_t& stop);
 
     // Calls a Bot API method and returns its "result".
-    // With interruptible = false the request is finished even while stopping.
-    nlohmann::json call(const std::string& method, const nlohmann::json& params, long timeout_s,
-                        bool interruptible = true);
+    nlohmann::json call(const std::string& method, const nlohmann::json& params, long timeout_s);
 
     // Switches between the direct route and the proxy. Returns false if there is no proxy.
     bool switch_route();

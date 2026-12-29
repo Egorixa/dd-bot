@@ -6,7 +6,7 @@
 
 ## Сборка
 
-Нужны CMake 3.24+, компилятор с C++20, libcurl и Python 3 для тестов.
+Нужны CMake 3.24+, компилятор с C++20, libcurl, SQLite и Python 3 для тестов.
 
 ```bash
 cmake -S . -B build && cmake --build build

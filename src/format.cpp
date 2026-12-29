@@ -1,0 +1,144 @@
+#include "format.hpp"
+
+#include "msk_time.hpp"
+
+namespace {
+
+constexpr std::int64_t kHomeworkHorizon = 14;
+constexpr std::int64_t kExamHorizon = 30;
+
+bool starts_character(char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; }
+
+std::string due_time(const Item& item) {
+    return item.has_time ? msk::clock(msk::minute_of(item.due_at)) : std::string();
+}
+
+std::string digest_line(const Item& item, std::int64_t today) {
+    const std::int64_t day = msk::day_of(item.due_at);
+    std::string when;
+    if (day != today && day != today + 1) when = msk::day_short(day);
+    if (item.has_time) when += (when.empty() ? "" : " ") + due_time(item);
+
+    std::string line = "• " + (when.empty() ? "" : when + "  ") + item_name(item);
+    if (item.kind != Kind::Homework && day > today + 1) line += ", через " + days_count(day - today);
+    return line;
+}
+
+}  // namespace
+
+std::size_t utf16_length(std::string_view text) {
+    std::size_t length = 0;
+    for (const char c : text) {
+        if (starts_character(c)) length += static_cast<unsigned char>(c) >= 0xF0 ? 2 : 1;
+    }
+    return length;
+}
+
+std::string clean_text(std::string_view text, std::size_t limit) {
+    std::string result;
+    std::size_t characters = 0;
+    bool space = false;
+    for (std::size_t i = 0; i < text.size();) {
+        std::size_t next = i + 1;
+        while (next < text.size() && !starts_character(text[next])) ++next;
+        if (static_cast<unsigned char>(text[i]) <= ' ') {
+            space = !result.empty();
+        } else {
+            if (characters + (space ? 1 : 0) >= limit) return result + "…";
+            if (space) {
+                result += ' ';
+                ++characters;
+                space = false;
+            }
+            result.append(text.substr(i, next - i));
+            ++characters;
+        }
+        i = next;
+    }
+    return result;
+}
+
+std::string days_count(std::int64_t days) {
+    const auto tens = days % 100;
+    const auto ones = days % 10;
+    const char* word = "дней";
+    if (tens < 11 || tens > 14) {
+        if (ones == 1) word = "день";
+        if (ones >= 2 && ones <= 4) word = "дня";
+    }
+    return std::to_string(days) + " " + word;
+}
+
+std::string kind_name(Kind kind) {
+    switch (kind) {
+        case Kind::Homework: return "Домашка";
+        case Kind::Test: return "Контрольная";
+        case Kind::Exam: return "Экзамен";
+    }
+    return "";
+}
+
+std::string due_short(const Item& item, std::int64_t today) {
+    const std::int64_t day = msk::day_of(item.due_at);
+    std::string text = day == today       ? "сегодня"
+                       : day == today + 1 ? "завтра"
+                                          : msk::day_short(day);
+    if (item.has_time) text += " " + due_time(item);
+    return text;
+}
+
+std::string item_name(const Item& item) {
+    std::string text = item.subject + ": ";
+    switch (item.kind) {
+        case Kind::Homework: text += item.title.empty() ? "домашка" : item.title; break;
+        case Kind::Test: text += "контрольная"; break;
+        case Kind::Exam: text += "ЭКЗАМЕН"; break;
+    }
+    if (item.kind != Kind::Homework && !item.title.empty()) text += ", " + item.title;
+    if (item.assignees.size() > 1) text += " (общий)";
+    return text;
+}
+
+std::string list_text(const std::string& title, const std::vector<Item>& items, std::size_t first,
+                      std::size_t count, std::int64_t now) {
+    std::string text = title + "\n";
+    for (std::size_t i = first; i < items.size() && i < first + count; ++i) {
+        text += "\n" + std::to_string(i + 1) + ". " + due_short(items[i], msk::day_of(now)) + "  " +
+                item_name(items[i]);
+        if (items[i].due_at < now) text += " (просрочено)";
+    }
+    return text;
+}
+
+std::string digest_text(const std::vector<Item>& items, std::int64_t now) {
+    const std::int64_t today = msk::day_of(now);
+    std::string text = msk::minute_of(now) < 12 * 60 ? "Доброе утро! " : "";
+    text += msk::day_long(today);
+
+    const char* section = "";
+    std::size_t hidden = 0;
+    bool empty = true;
+    for (const auto& item : items) {
+        const std::int64_t day = msk::day_of(item.due_at);
+        const auto horizon = item.kind == Kind::Homework ? kHomeworkHorizon : kExamHorizon;
+        if (day > today + horizon) continue;
+        empty = false;
+
+        const char* own_section = item.due_at < now  ? "ПРОСРОЧЕНО"
+                                  : day == today     ? "СЕГОДНЯ"
+                                  : day == today + 1 ? "ЗАВТРА"
+                                                     : "ДАЛЬШЕ";
+        std::string block = "\n";
+        if (std::string_view(section) != own_section) block += "\n" + std::string(own_section) + "\n";
+        block += digest_line(item, today);
+        if (hidden > 0 || utf16_length(text) + utf16_length(block) > kMaxMessage) {
+            ++hidden;
+            continue;
+        }
+        section = own_section;
+        text += block;
+    }
+    if (empty) text += "\n\nБлижайших дедлайнов нет.";
+    if (hidden > 0) text += "\n\nИ ещё " + std::to_string(hidden) + ", все в /list";
+    return text;
+}

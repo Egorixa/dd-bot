@@ -33,7 +33,7 @@ bool Telegram::switch_route() {
 }
 
 nlohmann::json Telegram::call(const std::string& method, const nlohmann::json& params,
-                              long timeout_s, bool interruptible) {
+                              long timeout_s) {
     CURL* curl = curl_.get();
     const std::string url = url_prefix_ + method;
     const std::string request = params.dump();
@@ -52,12 +52,9 @@ nlohmann::json Telegram::call(const std::string& method, const nlohmann::json& p
     // Set explicitly so that proxy variables in the environment have no effect.
     curl_easy_setopt(curl, CURLOPT_PROXY, via_proxy_ ? proxy_.c_str() : "");
     curl_easy_setopt(curl, CURLOPT_NOPROXY, "");
-    if (interruptible) {
-        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, on_progress);
-        curl_easy_setopt(curl, CURLOPT_XFERINFODATA,
-                         const_cast<std::sig_atomic_t*>(&stop_));
-    }
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, on_progress);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, const_cast<std::sig_atomic_t*>(&stop_));
 
     const CURLcode code = curl_easy_perform(curl);
     if (code == CURLE_ABORTED_BY_CALLBACK) throw Stopped{};

@@ -1,21 +1,794 @@
 #include "bot.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <iterator>
 
-Outcome handle_update(const nlohmann::json& update, const std::vector<std::int64_t>& allowed_ids) {
-    const auto message = update.find("message");
-    if (message == update.end() || !message->contains("from")) return {};
+#include "format.hpp"
+#include "msk_time.hpp"
 
-    // Private chats only: the bot has nothing to say in groups.
-    const auto& chat = message->at("chat");
-    if (chat.at("type").get<std::string>() != "private") return {};
+using nlohmann::json;
 
-    const auto sender = message->at("from").at("id").get<std::int64_t>();
-    if (std::find(allowed_ids.begin(), allowed_ids.end(), sender) == allowed_ids.end()) {
-        return {.reply = std::nullopt, .stranger = sender};
+namespace {
+
+constexpr int kDefaultDigest = 8 * 60;
+constexpr int kLatestDigest = 22 * 60;  // a missed digest is not sent after this
+constexpr std::int64_t kPageSize = 10;
+constexpr int kMonthsAhead = 12;
+constexpr std::size_t kMaxSubject = 40;
+constexpr std::size_t kMaxTitle = 150;
+constexpr std::size_t kMaxName = 30;
+
+constexpr const char* kStaleButton = "Эта кнопка уже не работает";
+
+json button(const std::string& text, const std::string& data) {
+    return json::object({{"text", text}, {"callback_data", data}});
+}
+
+json row(std::initializer_list<json> buttons) {
+    json result = json::array();
+    for (const auto& b : buttons) result.push_back(b);
+    return result;
+}
+
+json main_keyboard() { return json::array({row({button("Список", "open"), button("Добавить", "add")})}); }
+
+std::vector<std::string> split(const std::string& data) {
+    std::vector<std::string> parts;
+    std::size_t start = 0;
+    while (true) {
+        const auto colon = data.find(':', start);
+        parts.push_back(data.substr(start, colon - start));
+        if (colon == std::string::npos) return parts;
+        start = colon + 1;
+    }
+}
+
+std::optional<std::int64_t> number(const std::string& text) {
+    std::int64_t value = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc() || end != text.data() + text.size()) return std::nullopt;
+    return value;
+}
+
+// 9:05, 14.30
+std::optional<int> parse_time(const std::string& text) {
+    const auto separator = text.find_first_of(":.");
+    if (separator == std::string::npos || text.size() - separator != 3) return std::nullopt;
+    const auto hours = number(text.substr(0, separator));
+    const auto minutes = number(text.substr(separator + 1));
+    if (!hours || !minutes || *hours < 0 || *hours > 23 || *minutes < 0 || *minutes > 59) {
+        return std::nullopt;
+    }
+    return static_cast<int>(*hours * 60 + *minutes);
+}
+
+std::int64_t due_from(const Draft& draft) {
+    return draft.minute < 0 ? msk::to_utc(draft.day + 1, 0) - 1
+                            : msk::to_utc(draft.day, draft.minute);
+}
+
+bool is_assigned(const Item& item, std::int64_t user) {
+    return std::any_of(item.assignees.begin(), item.assignees.end(),
+                       [&](const Assignee& a) { return a.user == user; });
+}
+
+bool is_done(const Item& item, std::int64_t user) {
+    return std::any_of(item.assignees.begin(), item.assignees.end(),
+                       [&](const Assignee& a) { return a.user == user && a.done; });
+}
+
+// Everybody the item concerns: the assignees and the creator.
+std::vector<std::int64_t> involved(const Item& item) {
+    std::vector<std::int64_t> users{item.creator};
+    for (const auto& a : item.assignees) {
+        if (a.user != item.creator) users.push_back(a.user);
+    }
+    return users;
+}
+
+bool same_content(const Item& a, const Item& b) {
+    const auto users = [](const Item& item) {
+        std::vector<std::int64_t> ids;
+        for (const auto& assignee : item.assignees) ids.push_back(assignee.user);
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    };
+    return a.kind == b.kind && a.subject == b.subject && a.title == b.title &&
+           a.due_at == b.due_at && a.has_time == b.has_time && users(a) == users(b);
+}
+
+json calendar(const std::string& prefix, int month, std::int64_t today) {
+    const auto day_button = [&](const std::string& text, std::int64_t day) {
+        return button(text, prefix + "day:" + std::to_string(day));
+    };
+    const auto month_button = [&](const char* text, int target) {
+        const int current = msk::month_of(today);
+        if (target < current || target > current + kMonthsAhead) return button("·", "noop");
+        return button(text, prefix + "month:" + std::to_string(target));
+    };
+
+    json keyboard = json::array();
+    keyboard.push_back(row({day_button("Сегодня", today), day_button("Завтра", today + 1)}));
+    keyboard.push_back(row({month_button("‹", month - 1), button(msk::month_title(month), "noop"),
+                            month_button("›", month + 1)}));
+    json names = json::array();
+    for (const char* name : {"пн", "вт", "ср", "чт", "пт", "сб", "вс"}) {
+        names.push_back(button(name, "noop"));
+    }
+    keyboard.push_back(names);
+
+    const std::int64_t first = msk::first_day(month);
+    const std::int64_t end = msk::first_day(month + 1);
+    for (std::int64_t monday = first - msk::weekday(first); monday < end; monday += 7) {
+        json week = json::array();
+        for (std::int64_t day = monday; day < monday + 7; ++day) {
+            const bool available = day >= first && day < end && day >= today;
+            week.push_back(available ? day_button(std::to_string(msk::day_of_month(day)), day)
+                                     : button("·", "noop"));
+        }
+        keyboard.push_back(week);
+    }
+    return keyboard;
+}
+
+}  // namespace
+
+Bot::Bot(Store& store, const std::vector<std::int64_t>& allowed_ids, std::int64_t now)
+    : store_(store) {
+    for (const auto id : allowed_ids) {
+        if (!is_allowed(id)) users_.push_back(id);
     }
 
-    return {.reply = Reply{chat.at("id").get<std::int64_t>(),
-                           "Я на связи. Дедлайны появятся в следующей версии."},
-            .stranger = std::nullopt};
+    Store::Transaction transaction(store_);
+    // Whoever is added after the digest time gets the first digest tomorrow.
+    const std::int64_t today = msk::day_of(now);
+    const std::int64_t last_day = msk::minute_of(now) >= kDefaultDigest ? today : today - 1;
+    for (const auto id : users_) store_.ensure_user(id, last_day);
+
+    const auto command = [](const char* name, const char* description) {
+        return json::object({{"command", name}, {"description", description}});
+    };
+    store_.enqueue("setMyCommands",
+                   {{"commands", json::array({command("add", "Добавить дедлайн"),
+                                              command("list", "Список дедлайнов"),
+                                              command("settings", "Время сводки")})}},
+                   now, "commands");
+    transaction.commit();
+}
+
+bool Bot::is_allowed(std::int64_t user) const {
+    return std::find(users_.begin(), users_.end(), user) != users_.end();
+}
+
+// ---------------------------------------------------------------- updates
+
+Bot::Handled Bot::handle(const json& update, std::int64_t now) {
+    const auto id = update.at("update_id").get<std::int64_t>();
+    try {
+        const bool is_message = update.contains("message");
+        if (!is_message && !update.contains("callback_query")) return {};
+        const json& event = update.at(is_message ? "message" : "callback_query");
+
+        // Private chats only: the bot has nothing to say in groups.
+        if (is_message &&
+            (!event.contains("from") || event.at("chat").at("type").get<std::string>() != "private")) {
+            return {};
+        }
+        Context c;
+        c.now = now;
+        c.user = event.at("from").at("id").get<std::int64_t>();
+        if (!is_allowed(c.user)) return {.stranger = c.user, .malformed = false};
+
+        Store::Transaction transaction(store_);
+        if (!store_.mark_processed(id, now)) return {};
+
+        User user = store_.user(c.user);
+        const auto name = clean_text(event.at("from").value("first_name", ""), kMaxName);
+        if (user.name != name) {
+            user.name = name;
+            store_.save_user(user);
+        }
+
+        if (is_message) {
+            on_text(c, event.value("text", ""));
+        } else {
+            if (event.contains("message")) {
+                c.message = event.at("message").at("message_id").get<std::int64_t>();
+            }
+            on_button(c, event.value("data", ""));
+            json answer = {{"callback_query_id", event.at("id")}};
+            if (!c.toast.empty()) answer["text"] = c.toast;
+            store_.enqueue("answerCallbackQuery", answer, now);
+        }
+        transaction.commit();
+        return {};
+    } catch (const json::exception&) {
+        return {.stranger = std::nullopt, .malformed = true};
+    }
+}
+
+void Bot::on_text(Context& c, const std::string& text) {
+    if (!text.empty() && text.front() == '/') {
+        const auto command = text.substr(0, text.find_first_of(" @\n"));
+        if (command == "/add") return start_add(c);
+        if (command == "/list") return show_list(c, "mine", 0);
+        if (command == "/settings") return show_settings(c);
+        return show_help(c);
+    }
+    if (auto draft = store_.draft(c.user)) return on_draft_text(c, *draft, text);
+    show_help(c);
+}
+
+void Bot::on_button(Context& c, const std::string& data) {
+    const Args args = split(data);
+    const std::string& action = args[0];
+    const auto value = args.size() > 1 ? number(args[1]) : std::nullopt;
+
+    if (action == "noop") return;
+    if (action == "add" || action == "open") {
+        c.message.reset();  // the message with this button stays in the chat
+        return action == "add" ? start_add(c) : show_list(c, "mine", 0);
+    }
+    if (action == "list" && args.size() == 3) return show_list(c, args[1], number(args[2]).value_or(0));
+    if (action == "w" && args.size() >= 3) return on_draft_button(c, args);
+    if (action == "digest" && value) return on_digest_time(c, static_cast<int>(*value));
+    if (action == "pause" && value) return on_pause(c, *value != 0);
+    if (args.size() == 4 && value) return on_item_button(c, args);
+    c.toast = kStaleButton;
+}
+
+void Bot::send(std::int64_t user, const std::string& text, const json& keyboard, std::int64_t now,
+               const std::string& key) {
+    store_.enqueue("sendMessage",
+                   {{"chat_id", user},
+                    {"text", text},
+                    {"reply_markup", json::object({{"inline_keyboard", keyboard}})}},
+                   now, key);
+}
+
+void Bot::show(Context& c, const std::string& text, const json& keyboard) {
+    if (!c.message) return send(c.user, text, keyboard, c.now);
+    store_.enqueue("editMessageText",
+                   {{"chat_id", c.user},
+                    {"message_id", *c.message},
+                    {"text", text},
+                    {"reply_markup", json::object({{"inline_keyboard", keyboard}})}},
+                   c.now);
+}
+
+void Bot::show_help(Context& c) {
+    const User user = store_.user(c.user);
+    show(c,
+         "Я слежу за дедлайнами, контрольными и экзаменами.\n\n"
+         "/add  добавить дедлайн\n"
+         "/list  список, отметить готовое, изменить\n"
+         "/settings  время сводки\n\n" +
+             (user.paused ? "Сводка сейчас на паузе."
+                          : "Сводка приходит каждый день в " + msk::clock(user.digest_minute) + "."),
+         main_keyboard());
+}
+
+// ---------------------------------------------------------------- list and items
+
+void Bot::show_list(Context& c, const std::string& view, std::int64_t page) {
+    const bool given = view == "given";
+    const auto items = given ? store_.given_items(c.user, c.now) : store_.active_items(c.user, c.now);
+    const auto total = static_cast<std::int64_t>(items.size());
+    const std::int64_t last_page = total == 0 ? 0 : (total - 1) / kPageSize;
+    page = std::clamp<std::int64_t>(page, 0, last_page);
+    const std::string name = given ? "given" : "mine";
+
+    json keyboard = json::array();
+    json numbers = json::array();
+    for (std::int64_t i = page * kPageSize; i < std::min(total, (page + 1) * kPageSize); ++i) {
+        numbers.push_back(button(std::to_string(i + 1), "item:" + std::to_string(items[i].id) + ":" +
+                                                            name + ":" + std::to_string(page)));
+        if (numbers.size() == 5) {
+            keyboard.push_back(numbers);
+            numbers = json::array();
+        }
+    }
+    if (!numbers.empty()) keyboard.push_back(numbers);
+
+    json pages = json::array();
+    if (page > 0) pages.push_back(button("‹", "list:" + name + ":" + std::to_string(page - 1)));
+    if (page < last_page) pages.push_back(button("›", "list:" + name + ":" + std::to_string(page + 1)));
+    if (!pages.empty()) keyboard.push_back(pages);
+
+    if (given) {
+        keyboard.push_back(row({button("Мои дедлайны", "list:mine:0")}));
+    } else if (!store_.given_items(c.user, c.now).empty()) {
+        keyboard.push_back(row({button("Назначено другим", "list:given:0")}));
+    }
+    keyboard.push_back(row({button("Добавить", "add")}));
+
+    if (total == 0) {
+        return show(c, given ? "Всё назначенное уже сделано." : "Дедлайнов нет.", keyboard);
+    }
+    show(c,
+         list_text(given ? "Назначено другим" : "Твои дедлайны", items,
+                   static_cast<std::size_t>(page * kPageSize), kPageSize, c.now) +
+             "\n\nНажми номер, чтобы отметить или изменить.",
+         keyboard);
+}
+
+std::string Bot::assignees_text(const std::vector<Assignee>& assignees, std::int64_t viewer) {
+    if (assignees.size() > 1 && assignees.size() == users_.size()) {
+        return users_.size() == 2 ? "обоим" : "всем";
+    }
+    std::string text;
+    for (const auto& a : assignees) {
+        std::string name = "тебе";
+        if (a.user != viewer) {
+            name = store_.user(a.user).name;
+            if (name.empty()) name = "другу";
+        }
+        text += (text.empty() ? "" : ", ") + name;
+    }
+    return text;
+}
+
+std::string Bot::card(const Item& item, std::int64_t viewer, std::int64_t now) {
+    const std::int64_t today = msk::day_of(now);
+    const std::int64_t day = msk::day_of(item.due_at);
+
+    std::string text = kind_name(item.kind) + ": " + item.subject;
+    if (!item.title.empty()) text += "\nЧто: " + item.title;
+    text += "\nСрок: " + due_short(item, today);
+    if (item.due_at < now) {
+        text += item.kind == Kind::Homework ? " (просрочено)" : " (прошло)";
+    } else if (day > today + 1) {
+        text += " (через " + days_count(day - today) + ")";
+    }
+    if (users_.size() > 1) text += "\nКому: " + assignees_text(item.assignees, viewer);
+    if (item.creator != viewer && is_allowed(item.creator)) {
+        const auto name = store_.user(item.creator).name;
+        if (!name.empty()) text += "\nОт кого: " + name;
+    }
+    std::vector<Assignee> done;
+    std::copy_if(item.assignees.begin(), item.assignees.end(), std::back_inserter(done),
+                 [](const Assignee& a) { return a.done; });
+    if (!done.empty()) {
+        std::string names;
+        for (const auto& a : done) {
+            const auto name = a.user == viewer ? std::string("ты") : store_.user(a.user).name;
+            names += (names.empty() ? "" : ", ") + (name.empty() ? "друг" : name);
+        }
+        text += "\nГотово: " + names;
+    }
+    return text;
+}
+
+void Bot::show_item(Context& c, const Item& item, const std::string& view, std::int64_t page) {
+    const auto action = [&](const char* text, const char* name) {
+        return button(text, std::string(name) + ":" + std::to_string(item.id) + ":" + view + ":" +
+                                std::to_string(page));
+    };
+    json keyboard = json::array();
+    if (is_assigned(item, c.user)) {
+        keyboard.push_back(
+            row({is_done(item, c.user) ? action("Вернуть в список", "undo") : action("✅ Готово", "done")}));
+    }
+    keyboard.push_back(row({action("Изменить", "edit"), action("Удалить", "del")}));
+    keyboard.push_back(row({button("‹ К списку", "list:" + view + ":" + std::to_string(page))}));
+    show(c, card(item, c.user, c.now), keyboard);
+}
+
+void Bot::on_item_button(Context& c, const Args& args) {
+    const std::string& action = args[0];
+    const std::string view = args[2] == "given" ? "given" : "mine";
+    const auto page = number(args[3]).value_or(0);
+
+    auto item = store_.item(number(args[1]).value_or(0));
+    const auto users = item ? involved(*item) : std::vector<std::int64_t>{};
+    if (std::find(users.begin(), users.end(), c.user) == users.end()) {
+        c.toast = "Этого дедлайна больше нет";
+        return show_list(c, view, page);
+    }
+
+    if (action == "item") return show_item(c, *item, view, page);
+    if (action == "edit") return start_edit(c, *item);
+    if (action == "done") {
+        store_.set_done(item->id, c.user, true, c.now);
+        c.toast = "Готово";
+        return show_list(c, view, page);
+    }
+    if (action == "undo") {
+        store_.set_done(item->id, c.user, false, c.now);
+        return show_item(c, *store_.item(item->id), view, page);
+    }
+    const std::string tail = ":" + args[1] + ":" + view + ":" + std::to_string(page);
+    if (action == "del") {
+        const bool shared = users.size() > 1;
+        return show(c,
+                    card(*item, c.user, c.now) +
+                        (shared ? "\n\nУдалить? Дедлайн пропадёт у обоих." : "\n\nУдалить?"),
+                    json::array({row({button("Удалить", "delete" + tail),
+                                      button("Оставить", "item" + tail)})}));
+    }
+    if (action == "delete") {
+        store_.delete_item(item->id, c.now);
+        for (const auto user : users) {
+            if (user != c.user) notify(user, "Дедлайн удалён", *item, c.now, false);
+        }
+        c.toast = "Удалено";
+        return show_list(c, view, page);
+    }
+    c.toast = kStaleButton;
+}
+
+void Bot::notify(std::int64_t user, const std::string& title, const Item& item, std::int64_t now,
+                 bool with_button) {
+    if (!is_allowed(user)) return;
+    json keyboard = json::array();
+    if (with_button) {
+        keyboard.push_back(row({button("Открыть", "item:" + std::to_string(item.id) + ":mine:0")}));
+    }
+    send(user, title + "\n\n" + card(item, user, now), keyboard, now);
+}
+
+// ---------------------------------------------------------------- settings and digest
+
+void Bot::show_settings(Context& c) {
+    const User user = store_.user(c.user);
+    json keyboard = json::array();
+    json times = json::array();
+    for (const int minute : {360, 420, 450, 480, 510, 540, 600, 720}) {
+        const auto text = msk::clock(minute);
+        times.push_back(button(minute == user.digest_minute ? "• " + text + " •" : text,
+                               "digest:" + std::to_string(minute)));
+        if (times.size() == 4) {
+            keyboard.push_back(times);
+            times = json::array();
+        }
+    }
+    keyboard.push_back(
+        row({user.paused ? button("Включить сводку", "pause:0") : button("Поставить на паузу", "pause:1")}));
+    show(c,
+         user.paused ? "Сводка на паузе."
+                     : "Сводка приходит каждый день в " + msk::clock(user.digest_minute) +
+                           " по Москве.\n\nВыбери другое время или поставь на паузу.",
+         keyboard);
+}
+
+void Bot::on_digest_time(Context& c, int minute) {
+    if (minute < 0 || minute >= kLatestDigest) {
+        c.toast = kStaleButton;
+        return;
+    }
+    User user = store_.user(c.user);
+    if (user.digest_minute == minute) return;
+    user.digest_minute = minute;
+    store_.save_user(user);
+    c.toast = "Сводка будет в " + msk::clock(minute);
+    show_settings(c);
+}
+
+void Bot::on_pause(Context& c, bool paused) {
+    User user = store_.user(c.user);
+    if (user.paused == paused) return;
+    user.paused = paused;
+    // Switching on in the afternoon must not bring the morning digest.
+    if (!paused && msk::minute_of(c.now) >= user.digest_minute) {
+        user.digest_last_day = msk::day_of(c.now);
+    }
+    store_.save_user(user);
+    show_settings(c);
+}
+
+void Bot::tick(std::int64_t now) {
+    const std::int64_t today = msk::day_of(now);
+    const int minute = msk::minute_of(now);
+    for (const auto id : users_) {
+        User user = store_.user(id);
+        if (user.paused || user.digest_last_day >= today || minute < user.digest_minute ||
+            minute >= kLatestDigest) {
+            continue;
+        }
+        Store::Transaction transaction(store_);
+        // An unsent digest of the previous day is replaced.
+        send(id, digest_text(store_.active_items(id, now), now), main_keyboard(), now,
+             "digest:" + std::to_string(id));
+        user.digest_last_day = today;
+        store_.save_user(user);
+        transaction.commit();
+    }
+}
+
+std::int64_t Bot::seconds_to_next_digest(std::int64_t now) {
+    const std::int64_t today = msk::day_of(now);
+    std::int64_t result = 24 * 3600;
+    for (const auto id : users_) {
+        const User user = store_.user(id);
+        if (user.paused) continue;
+        std::int64_t next = msk::to_utc(today, user.digest_minute);
+        if (user.digest_last_day >= today || next <= now) {
+            next = msk::to_utc(today + 1, user.digest_minute);
+        }
+        result = std::min(result, next - now);
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------- adding and editing
+
+void Bot::start_add(Context& c) {
+    Draft draft;
+    draft.step = "kind";
+    draft.id = store_.new_draft(c.user, draft);
+    show_step(c, draft);
+}
+
+void Bot::start_edit(Context& c, const Item& item) {
+    Draft draft;
+    draft.step = "review";
+    draft.kind = item.kind;
+    draft.subject = item.subject;
+    draft.title = item.title;
+    draft.day = msk::day_of(item.due_at);
+    draft.minute = item.has_time ? msk::minute_of(item.due_at) : -1;
+    for (const auto& a : item.assignees) draft.assignees.push_back(a.user);
+    draft.item_id = item.id;
+    draft.reviewed = true;
+    draft.id = store_.new_draft(c.user, draft);
+    show_step(c, draft);
+}
+
+Item Bot::item_from(const Draft& draft, std::int64_t user) const {
+    Item item;
+    item.id = draft.item_id;
+    item.kind = draft.kind;
+    item.subject = draft.subject;
+    item.title = draft.title;
+    item.due_at = due_from(draft);
+    item.has_time = draft.minute >= 0;
+    item.creator = user;
+    for (const auto id : draft.assignees) item.assignees.push_back({id, false});
+    return item;
+}
+
+// Moves the draft on. After the summary was shown, any step leads back to it.
+void Bot::go(Context& c, Draft& draft, const std::string& step) {
+    draft.step = draft.reviewed && step != "time" ? "review" : step;
+    if (draft.step == "who" && users_.size() == 1) {
+        draft.assignees = {c.user};
+        draft.step = "review";
+    }
+    if (draft.step == "review") draft.reviewed = true;
+    store_.save_draft(c.user, draft);
+    show_step(c, draft);
+}
+
+void Bot::show_step(Context& c, const Draft& draft) {
+    const std::string prefix = "w:" + std::to_string(draft.id) + ":";
+    const auto w = [&](const std::string& text, const std::string& action) {
+        return button(text, prefix + action);
+    };
+
+    std::string text = draft.item_id ? "Изменение дедлайна" : "Новый дедлайн";
+    if (draft.step != "kind" && draft.step != "review") {
+        text += "\n" + kind_name(draft.kind) + (draft.subject.empty() ? "" : ": " + draft.subject);
+    }
+    text += "\n\n";
+    json keyboard = json::array();
+
+    if (draft.step == "kind") {
+        text += "Что это?";
+        keyboard.push_back(row({w("Домашка", "kind:0")}));
+        keyboard.push_back(row({w("Контрольная", "kind:1"), w("Экзамен", "kind:2")}));
+    } else if (draft.step == "subject") {
+        json pair = json::array();
+        for (const auto& [id, subject] : store_.recent_subjects(c.user, 8)) {
+            pair.push_back(w(subject, "subject:" + std::to_string(id)));
+            if (pair.size() == 2) {
+                keyboard.push_back(pair);
+                pair = json::array();
+            }
+        }
+        if (!pair.empty()) keyboard.push_back(pair);
+        text += keyboard.empty() ? "Какой предмет? Напиши сообщением."
+                                 : "Какой предмет? Выбери или напиши новый сообщением.";
+    } else if (draft.step == "title") {
+        text += draft.kind == Kind::Homework ? "Что сделать? Напиши сообщением, например: дз 7."
+                                             : "Какие темы? Напиши сообщением или пропусти.";
+        keyboard.push_back(row({w("Пропустить", "skip")}));
+    } else if (draft.step == "date") {
+        text += "Какая дата?";
+        keyboard = calendar(prefix, msk::month_of(msk::day_of(c.now)), msk::day_of(c.now));
+    } else if (draft.step == "time") {
+        text += "Дата: " + msk::day_short(draft.day) +
+                "\nВо сколько? Выбери или напиши, например: 14:30.";
+        json times = json::array();
+        for (const int minute : {540, 600, 720, 840, 960, 1080, 1200, 1439}) {
+            times.push_back(w(msk::clock(minute), "time:" + std::to_string(minute)));
+            if (times.size() == 4) {
+                keyboard.push_back(times);
+                times = json::array();
+            }
+        }
+        keyboard.push_back(row({w("Без времени", "time:-1")}));
+    } else if (draft.step == "who") {
+        text += "Кому?";
+        json people = json::array({w("Мне", "who:" + std::to_string(c.user))});
+        for (const auto id : users_) {
+            if (id == c.user) continue;
+            const auto name = store_.user(id).name;
+            people.push_back(w(name.empty() ? "Другу" : name, "who:" + std::to_string(id)));
+        }
+        keyboard.push_back(people);
+        keyboard.push_back(row({w(users_.size() == 2 ? "Обоим" : "Всем", "who:0")}));
+    } else {
+        text += card(item_from(draft, c.user), c.user, c.now);
+        keyboard.push_back(row({w("Сохранить", "save")}));
+        keyboard.push_back(row({w("Тип", "change:kind"), w("Предмет", "change:subject"),
+                                w("Что", "change:title")}));
+        json second = row({w("Срок", "change:date")});
+        if (users_.size() > 1) second.push_back(w("Кому", "change:who"));
+        keyboard.push_back(second);
+    }
+    keyboard.push_back(row({w("Отмена", "cancel")}));
+    show(c, text, keyboard);
+}
+
+void Bot::on_draft_button(Context& c, const Args& args) {
+    auto found = store_.draft(c.user);
+    if (!found || number(args[1]) != found->id) {
+        c.toast = kStaleButton;
+        return;
+    }
+    Draft& draft = *found;
+    const std::string& action = args[2];
+    const std::string argument = args.size() > 3 ? args[3] : "";
+    const auto value = number(argument);
+    const std::int64_t today = msk::day_of(c.now);
+
+    if (action == "cancel") {
+        store_.drop_draft(c.user);
+        return show(c, draft.item_id ? "Ничего не изменил." : "Не добавил.", main_keyboard());
+    }
+    if (action == "kind" && draft.step == "kind" && value && *value >= 0 && *value <= 2) {
+        draft.kind = static_cast<Kind>(*value);
+        return go(c, draft, "subject");
+    }
+    if (action == "subject" && draft.step == "subject" && value) {
+        for (const auto& [id, subject] : store_.recent_subjects(c.user, 100)) {
+            if (id != *value) continue;
+            draft.subject = subject;
+            return go(c, draft, "title");
+        }
+    }
+    if (action == "skip" && draft.step == "title") {
+        draft.title.clear();
+        return go(c, draft, "date");
+    }
+    if (action == "month" && draft.step == "date" && value) {
+        const int current = msk::month_of(today);
+        const int month = static_cast<int>(
+            std::clamp<std::int64_t>(*value, current, current + kMonthsAhead));
+        json keyboard = calendar("w:" + args[1] + ":", month, today);
+        keyboard.push_back(row({button("Отмена", "w:" + args[1] + ":cancel")}));
+        store_.enqueue("editMessageReplyMarkup",
+                       {{"chat_id", c.user},
+                        {"message_id", c.message.value_or(0)},
+                        {"reply_markup", json::object({{"inline_keyboard", keyboard}})}},
+                       c.now);
+        return;
+    }
+    if (action == "day" && draft.step == "date" && value) {
+        if (*value < today || msk::month_of(*value) > msk::month_of(today) + kMonthsAhead) {
+            c.toast = "Этот день уже прошёл";
+            return show_step(c, draft);
+        }
+        draft.day = *value;
+        return go(c, draft, "time");
+    }
+    if (action == "time" && draft.step == "time" && value && *value >= -1 && *value < 24 * 60) {
+        Draft next = draft;
+        next.minute = static_cast<int>(*value);
+        if (due_from(next) <= c.now) {
+            c.toast = "Это время уже прошло";
+            return;
+        }
+        return go(c, next, "who");
+    }
+    if (action == "who" && draft.step == "who" && value) {
+        if (*value == 0) {
+            draft.assignees = users_;
+            return go(c, draft, "review");
+        }
+        if (is_allowed(*value)) {
+            draft.assignees = {*value};
+            return go(c, draft, "review");
+        }
+    }
+    if (action == "change" && draft.step == "review") {
+        for (const char* step : {"kind", "subject", "title", "date", "who"}) {
+            if (argument != step) continue;
+            draft.step = argument;
+            store_.save_draft(c.user, draft);
+            return show_step(c, draft);
+        }
+    }
+    if (action == "save" && draft.step == "review") return save(c, draft);
+    c.toast = kStaleButton;
+}
+
+void Bot::on_draft_text(Context& c, Draft& draft, const std::string& text) {
+    if (draft.step == "subject") {
+        const auto subject = clean_text(text, kMaxSubject);
+        if (!subject.empty()) {
+            draft.subject = subject;
+            return go(c, draft, "title");
+        }
+    } else if (draft.step == "title") {
+        const auto title = clean_text(text, kMaxTitle);
+        if (!title.empty()) {
+            draft.title = title;
+            return go(c, draft, "date");
+        }
+    } else if (draft.step == "time") {
+        if (const auto minute = parse_time(clean_text(text, 10))) {
+            Draft next = draft;
+            next.minute = *minute;
+            if (due_from(next) > c.now) return go(c, next, "who");
+            send(c.user, "Это время уже прошло.", json::array(), c.now);
+        }
+    }
+    show_step(c, draft);
+}
+
+void Bot::save(Context& c, Draft& draft) {
+    Item item = item_from(draft, c.user);
+    std::vector<std::int64_t> before;  // who already knows about the item
+    std::string title = "Добавил";
+
+    if (draft.item_id) {
+        const auto old = store_.item(draft.item_id);
+        if (!old) {
+            store_.drop_draft(c.user);
+            return show(c, "Этот дедлайн уже удалили.", main_keyboard());
+        }
+        before = involved(*old);
+        item.creator = old->creator;
+        if (same_content(*old, item)) {
+            store_.drop_draft(c.user);
+            return show(c, "Ничего не изменилось.", main_keyboard());
+        }
+        store_.update_item(item, c.now);
+        title = "Изменил";
+    } else {
+        if (item.due_at <= c.now) {
+            c.toast = "Этот срок уже прошёл";
+            draft.step = "date";
+            store_.save_draft(c.user, draft);
+            return show_step(c, draft);
+        }
+        item.id = store_.add_item(item, c.now);
+    }
+    store_.drop_draft(c.user);
+    item = *store_.item(item.id);
+
+    const auto after = involved(item);
+    const auto contains = [](const std::vector<std::int64_t>& users, std::int64_t user) {
+        return std::find(users.begin(), users.end(), user) != users.end();
+    };
+    for (const auto user : users_) {
+        if (user == c.user) continue;
+        if (contains(before, user) && contains(after, user)) {
+            notify(user, "Дедлайн изменён", item, c.now, true);
+        } else if (contains(after, user)) {
+            notify(user, "Новый дедлайн", item, c.now, true);
+        } else if (contains(before, user)) {
+            notify(user, "Этот дедлайн больше не на тебе", item, c.now, false);
+        }
+    }
+
+    std::string text = title + "\n\n" + card(item, c.user, c.now);
+    const std::int64_t today = msk::day_of(c.now);
+    if (is_assigned(item, c.user) && item.due_at > c.now && msk::day_of(item.due_at) == today &&
+        store_.user(c.user).digest_last_day >= today) {
+        text += "\n\nСрок сегодня, а сводка уже была. Ещё раз не напомню.";
+    }
+    show(c, text, main_keyboard());
 }

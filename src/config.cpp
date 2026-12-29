@@ -60,6 +60,12 @@ Config load_config(const GetEnv& get_env) {
     config.api_base = get(get_env, "DDBOT_API_BASE");
     if (config.api_base.empty()) config.api_base = "https://api.telegram.org";
     config.proxy = get(get_env, "DDBOT_PROXY");
+    config.db_path = get(get_env, "DDBOT_DB");
+    if (config.db_path.empty()) {
+        // Set by systemd, see StateDirectory in the service file.
+        const auto directory = get(get_env, "STATE_DIRECTORY");
+        config.db_path = directory.empty() ? "ddbot.db" : directory + "/ddbot.db";
+    }
     config.allowed_ids = parse_ids(get(get_env, "DDBOT_ALLOWED_IDS"));
     return config;
 }

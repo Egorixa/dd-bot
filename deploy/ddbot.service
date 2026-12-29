@@ -2,8 +2,8 @@
 Description=Deadline reminder bot
 Wants=network-online.target
 After=network-online.target
-StartLimitIntervalSec=10min
-StartLimitBurst=10
+# Never give up: the cause may be temporary, such as a full disk.
+StartLimitIntervalSec=0
 
 [Service]
 User=ddbot
@@ -11,6 +11,8 @@ EnvironmentFile=/etc/ddbot/env
 ExecStart=/opt/ddbot/ddbot
 Restart=always
 RestartSec=10
+RestartSteps=5
+RestartMaxDelaySec=10min
 # Bad configuration or a rejected token: restarting will not help.
 RestartPreventExitStatus=78
 StateDirectory=ddbot
