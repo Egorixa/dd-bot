@@ -512,7 +512,8 @@ void test_settings() {
     chat.now = at(kMonday, 8);
     chat.tick();
     CHECK(chat.messages(kEgor) == 1);
-    chat.press(kEgor, "Поставить на паузу");
+    chat.press(kEgor, "Выключить сводку");
+    chat.press(kEgor, "Пока не включу");
     chat.now = at(kMonday, 9);
     chat.tick();
     CHECK(chat.messages(kEgor) == 1);
@@ -549,6 +550,7 @@ void test_pings() {
     for (const auto user : {kEgor, kSasha}) {
         User settings = chat.store.user(user);
         settings.paused = true;
+        settings.pause_day = kMonday + 100;
         chat.store.save_user(settings);
     }
     const auto start = chat.messages(kEgor);
@@ -812,6 +814,89 @@ void test_app_link_is_limited() {
     CHECK(chat.store.active_items(kEgor, chat.now).empty());
 }
 
+// Runs the clock day by day at 07:59, 08:00 and 12:00 and notes the days with a message.
+std::vector<std::int64_t> message_days(Chat& chat, std::int64_t user, int days) {
+    std::vector<std::int64_t> result;
+    const auto first = msk::day_of(chat.now) + 1;
+    for (auto day = first; day < first + days; ++day) {
+        for (const auto time : {at(day, 7, 59), at(day, 8), at(day, 12)}) {
+            chat.now = time;
+            const auto before = chat.messages(user);
+            const bool due = chat.bot.seconds_to_next_event(chat.now - 1) == 1;
+            chat.tick();
+            if (chat.messages(user) == before) continue;
+            CHECK(time == at(day, 8) && due);
+            result.push_back(day - kMonday);
+        }
+    }
+    return result;
+}
+
+void test_pause_for_a_time() {
+    Chat chat({kEgor}, at(kMonday, 12));
+    chat.type(kEgor, "/settings");
+    chat.press(kEgor, "Выключить сводку");
+    chat.press(kEgor, "3 дня");
+    CHECK(contains(chat.screen(kEgor).text, "Снова придёт: чт 14.01 в 08:00."));
+    CHECK((message_days(chat, kEgor, 5) == std::vector<std::int64_t>{3, 4, 5}));
+    CHECK(!contains(chat.screen(kEgor).text, "снова включена"));  // only the first time
+
+    // Up to a chosen date.
+    chat.type(kEgor, "/settings");
+    chat.press(kEgor, "Выключить сводку");
+    chat.press(kEgor, "Выбрать дату");
+    CHECK(!chat.has_button(kEgor, "Сегодня") && !chat.has_button(kEgor, "16"));
+    chat.press(kEgor, "›");
+    chat.press(kEgor, "‹");
+    chat.press(kEgor, "18");
+    CHECK(contains(chat.screen(kEgor).text, "Снова придёт: пн 18.01"));
+    chat.now = at(kMonday + 7, 8);
+    chat.tick();
+    CHECK(chat.screen(kEgor).text.starts_with("Сводка снова включена.\n\nДоброе утро! Понедельник, 18 января"));
+
+    // The bot was down on the day of return.
+    chat.type(kEgor, "/settings");
+    chat.press(kEgor, "Выключить сводку");
+    chat.press(kEgor, "Неделя");
+    chat.now = at(kMonday + 20, 9);
+    chat.tick();
+    CHECK(chat.screen(kEgor).text.starts_with("Сводка снова включена."));
+    chat.tick();
+    CHECK(!chat.store.user(kEgor).paused);
+}
+
+void test_pause_without_end() {
+    Chat chat({kEgor, kSasha}, at(kMonday, 12));
+    chat.store.add_item(make(Kind::Homework, "Алгосы", "", kMonday + 20, -1, {kEgor}), chat.now);
+    chat.store.add_item(make(Kind::Homework, "Физра", "", kMonday + 1, -1, {kEgor}), chat.now);
+    chat.store.add_item(make(Kind::Exam, "Матан", "", kMonday + 29, 600, {kEgor}), chat.now);
+    chat.type(kEgor, "/settings");
+    chat.press(kEgor, "Выключить сводку");
+    chat.press(kEgor, "Пока не включу");
+    CHECK(contains(chat.screen(kEgor).text, "Раз в 2 недели буду об этом напоминать"));
+    CHECK((message_days(chat, kEgor, 27) == std::vector<std::int64_t>{14}));
+    CHECK(chat.messages(kSasha) == 27);  // the other user is not affected
+    CHECK_EQUAL(chat.screen(kEgor).text,
+                "Напоминаю: утренняя сводка выключена.\nДедлайнов на ближайшие 2 недели: 1.");
+    CHECK((message_days(chat, kEgor, 20) == std::vector<std::int64_t>{28, 42}));
+
+    // Both ways out are in the reminder itself.
+    const auto reminder = chat.screen(kEgor);
+    chat.press(kEgor, "Выключить на срок");
+    chat.press(kEgor, "2 недели");
+    CHECK(!chat.store.user(kEgor).pause_open);
+    chat.press_data(kEgor, reminder.message_id, *Chat::find(reminder, "Включить сводку"));
+    CHECK(chat.toast == "Сводка включена" && chat.has_button(kEgor, "Выключить сводку"));
+    CHECK((message_days(chat, kEgor, 2) == std::vector<std::int64_t>{48, 49}));
+
+    chat.type(kEgor, "/settings");
+    for (const char* data : {"off", "off:for", "off:for:-1", "off:for:9999", "off:day:0", "off:day:99999",
+                             "off:month:x", "off:what:1", "pause:x"}) {
+        chat.press_data(kEgor, chat.screen(kEgor).message_id, data);
+        CHECK(!chat.store.user(kEgor).paused);
+    }
+}
+
 void test_new_user_gets_no_digest_at_once() {
     Chat chat({kEgor}, at(kMonday, 14));
     chat.tick();
@@ -886,6 +971,8 @@ void bot_tests() {
     test_pings_of_finished_items();
     test_pings_follow_the_due_time();
     test_ping_choices();
+    test_pause_for_a_time();
+    test_pause_without_end();
     test_app_round_trip();
     test_app_button_is_refreshed();
     test_app_rejects_bad_data();

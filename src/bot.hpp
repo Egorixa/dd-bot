@@ -64,7 +64,10 @@ private:
     void move_pings(const Item& before, const Item& after, std::int64_t now);
     void on_item_button(Context& c, const Args& args);
     void on_digest_time(Context& c, int minute);
-    void on_pause(Context& c, bool paused);
+    void switch_digest_on(Context& c);
+    void on_pause_button(Context& c, const Args& args);
+    // days = 0 means "until switched on".
+    void pause_digest(Context& c, std::int64_t days);
 
     void start_add(Context& c);
     void start_edit(Context& c, const Item& item);

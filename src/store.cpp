@@ -114,11 +114,24 @@ void Store::migrate() {
         Statement s(db_.get(), "PRAGMA user_version");
         if (s.step()) version = s.number(0);
     }
-    if (version > 2) throw StoreError("database: created by a newer version of the bot");
-    if (version == 2) return;
+    if (version > 3) throw StoreError("database: created by a newer version of the bot");
+    if (version == 3) return;
 
     Transaction transaction(*this);
     if (version < 1) create_tables();
+    if (version < 2) add_pings();
+    // Whoever has paused the digest before gets the first reminder in two weeks.
+    exec(R"sql(
+        ALTER TABLE users ADD COLUMN pause_day INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE users ADD COLUMN pause_open INTEGER NOT NULL DEFAULT 0;
+        UPDATE users SET pause_open = 1, pause_day = (strftime('%s', 'now') + 10800) / 86400 + 14
+            WHERE paused;
+        PRAGMA user_version = 3;
+    )sql");
+    transaction.commit();
+}
+
+void Store::add_pings() {
     exec(R"sql(
         CREATE TABLE pings (
             item_id INTEGER NOT NULL,
@@ -134,9 +147,7 @@ void Store::migrate() {
             key   TEXT PRIMARY KEY,
             value INTEGER NOT NULL
         ) WITHOUT ROWID;
-        PRAGMA user_version = 2;
     )sql");
-    transaction.commit();
 }
 
 void Store::create_tables() {
@@ -212,7 +223,9 @@ void Store::ensure_user(std::int64_t id, std::int64_t digest_last_day) {
 
 User Store::user(std::int64_t id) {
     Statement s(db_.get(),
-                "SELECT name, digest_minute, digest_last_day, paused FROM users WHERE id = ?", id);
+                "SELECT name, digest_minute, digest_last_day, paused, pause_day, pause_open "
+                "FROM users WHERE id = ?",
+                id);
     if (!s.step()) throw StoreError("database: no such user");
     User user;
     user.id = id;
@@ -220,14 +233,18 @@ User Store::user(std::int64_t id) {
     user.digest_minute = static_cast<int>(s.number(1));
     user.digest_last_day = s.number(2);
     user.paused = s.number(3) != 0;
+    user.pause_day = s.number(4);
+    user.pause_open = s.number(5) != 0;
     return user;
 }
 
 void Store::save_user(const User& user) {
     Statement(db_.get(),
-              "UPDATE users SET name = ?, digest_minute = ?, digest_last_day = ?, paused = ? "
+              "UPDATE users SET name = ?, digest_minute = ?, digest_last_day = ?, paused = ?, "
+              "pause_day = ?, pause_open = ? "
               "WHERE id = ?",
-              user.name, user.digest_minute, user.digest_last_day, user.paused, user.id)
+              user.name, user.digest_minute, user.digest_last_day, user.paused,
+              user.pause_day, user.pause_open, user.id)
         .run();
 }
 

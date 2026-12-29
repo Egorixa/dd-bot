@@ -1,4 +1,5 @@
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -113,13 +114,26 @@ void test_migration() {
         item.assignees = {{kOwner, false}};
         id = store.add_item(item, 0);
     }
-    sqlite3* db = nullptr;
-    sqlite3_open(file.c_str(), &db);
-    CHECK(sqlite3_exec(db, "DROP TABLE pings; DROP TABLE state; PRAGMA user_version = 1;", nullptr,
-                       nullptr, nullptr) == SQLITE_OK);
-    sqlite3_close(db);
+    const auto run = [&](const char* sql) {
+        sqlite3* db = nullptr;
+        sqlite3_open(file.c_str(), &db);
+        const bool ok = sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
+        CHECK_EQUAL(ok ? "" : sqlite3_errmsg(db), "");
+        sqlite3_close(db);
+    };
+    run("ALTER TABLE users DROP COLUMN pause_day; ALTER TABLE users DROP COLUMN pause_open;"
+        "UPDATE users SET paused = 1; PRAGMA user_version = 2;");
+    {
+        Store store(file);  // from the second version
+        const auto user = store.user(kOwner);
+        const auto today = msk::day_of(std::time(nullptr));
+        CHECK(user.paused && user.pause_open);
+        CHECK(user.pause_day >= today + 13 && user.pause_day <= today + 14);
+    }
+    run("ALTER TABLE users DROP COLUMN pause_day; ALTER TABLE users DROP COLUMN pause_open;"
+        "DROP TABLE pings; DROP TABLE state; PRAGMA user_version = 1;");
 
-    Store store(file);
+    Store store(file);  // from the first one
     CHECK(store.item(id) && store.item(id)->subject == "Матан");
     store.save_ping({id, kOwner, 60, 5, false});
     CHECK(store.next_ping_time() == 5);

@@ -20,6 +20,10 @@ struct User {
     int digest_minute = 8 * 60;
     std::int64_t digest_last_day = 0;
     bool paused = false;
+    // While paused: the day when the digest comes back, or, if the pause has no end,
+    // the day of the next reminder that it is off.
+    std::int64_t pause_day = 0;
+    bool pause_open = false;
 };
 
 struct Assignee {
@@ -148,6 +152,7 @@ private:
     void exec(const char* sql);
     void migrate();
     void create_tables();
+    void add_pings();
     std::vector<Item> load_items(const std::string& where, std::int64_t user, std::int64_t now);
     std::vector<Assignee> load_assignees(std::int64_t item);
 
