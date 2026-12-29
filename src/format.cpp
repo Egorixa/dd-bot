@@ -69,6 +69,20 @@ std::string days_count(std::int64_t days) {
     return std::to_string(days) + " " + word;
 }
 
+std::string base64url(std::string_view data) {
+    constexpr std::string_view alphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    std::string result;
+    unsigned buffer = 0;
+    int bits = 0;
+    for (const char c : data) {
+        buffer = (buffer << 8 | static_cast<unsigned char>(c)) & 0xFFFFFF;
+        for (bits += 8; bits >= 6; bits -= 6) result += alphabet[buffer >> (bits - 6) & 63];
+    }
+    if (bits > 0) result += alphabet[buffer << (6 - bits) & 63];
+    return result;
+}
+
 std::string kind_name(Kind kind) {
     switch (kind) {
         case Kind::Homework: return "Домашка";

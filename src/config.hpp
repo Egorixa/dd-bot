@@ -11,6 +11,7 @@ struct Config {
     std::string api_base;
     std::string proxy;  // optional, used only when the direct route fails
     std::string db_path;
+    std::string app_url;  // page of the Mini App, empty if it is not used
     std::vector<std::int64_t> allowed_ids;
 };
 

@@ -18,6 +18,8 @@ std::string clean_text(std::string_view text, std::size_t limit);
 // 1 день, 2 дня, 5 дней
 std::string days_count(std::int64_t days);
 
+std::string base64url(std::string_view data);
+
 std::string kind_name(Kind kind);
 // сегодня 23:59 | завтра 10:00 | пт 15.01
 std::string due_short(const Item& item, std::int64_t today);

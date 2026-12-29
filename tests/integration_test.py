@@ -3,6 +3,7 @@
 Usage: integration_test.py <path to ddbot>
 """
 
+import base64
 import email
 import email.policy
 import json
@@ -130,12 +131,14 @@ class FakeTelegram:
 
 
 class Bot:
-    def __init__(self, api_base, db, proxy=None):
+    def __init__(self, api_base, db, proxy=None, app_url=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith("DDBOT_")}
         env.update(DDBOT_TOKEN=TOKEN, DDBOT_ALLOWED_IDS=str(FRIEND), DDBOT_API_BASE=api_base,
                    DDBOT_DB=db)
         if proxy:
             env["DDBOT_PROXY"] = proxy
+        if app_url:
+            env["DDBOT_APP_URL"] = app_url
         self.process = subprocess.Popen(
             [BINARY], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
@@ -355,6 +358,28 @@ def restores_from_the_sent_copy(db):
     assert any("Алгосы: дз 7" in m["text"] for m in api.sent), api.sent
 
 
+def mini_app_round_trip(db):
+    change = {"v": 1, "add": [{"k": 0, "s": "Алгосы", "n": "дз 7", "m": 1080, "w": 1}]}
+    change["add"][0]["d"] = int(time.time() + 3 * 3600) // 86400 + 1
+    update = message(5, FRIEND)
+    del update["message"]["text"]
+    update["message"]["web_app_data"] = {"data": json.dumps(change), "button_text": "Календарь"}
+    api = FakeTelegram([update])
+    bot = Bot(api.url, db, app_url="https://app.test/")
+    try:
+        wait_for(lambda: api.sent, "answer to the app")
+    finally:
+        code, log, _ = bot.stop()
+        api.close()
+    assert code == 0, (code, log)
+    assert api.sent[0]["text"] == "Добавлено\n• завтра 18:00  Алгосы: дз 7", api.sent
+    link = api.sent[0]["reply_markup"]["keyboard"][0][0]["web_app"]["url"]
+    prefix, _, data = link.partition("#d=")
+    assert prefix == "https://app.test/", link
+    data = json.loads(base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)))
+    assert [row[2:4] for row in data["i"]] == [["Алгосы", "дз 7"]], data
+
+
 def main():
     scenarios = [
         replies_only_to_listed_users,
@@ -365,6 +390,7 @@ def main():
         dialog_survives_a_crash,
         sends_the_digest_once,
         restores_from_the_sent_copy,
+        mini_app_round_trip,
     ]
     failed = 0
     with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(len(scenarios)) as pool:

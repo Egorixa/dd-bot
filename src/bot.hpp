@@ -18,10 +18,15 @@ public:
         bool malformed = false;
     };
 
-    Bot(Store& store, const std::vector<std::int64_t>& allowed_ids, std::int64_t now);
+    // app_url is the page of the Mini App. Without it the bot works in the chat only.
+    Bot(Store& store, const std::vector<std::int64_t>& allowed_ids, std::int64_t now,
+        std::string app_url = "");
 
     // Handles an update once, even if it is delivered again.
     Handled handle(const nlohmann::json& update, std::int64_t now);
+
+    // Must be called for every request that Telegram has accepted. Removes it from the queue.
+    void on_sent(const Outgoing& request, const nlohmann::json& result, std::int64_t now);
 
     // Queues the digests and reminders that are due.
     void tick(std::int64_t now);
@@ -69,6 +74,22 @@ private:
     void show_step(Context& c, const Draft& draft);
     void save(Context& c, Draft& draft);
 
+    // Adds or, if it has an id, changes the item and tells the others.
+    // Returns what is wrong, or "" and the stored item.
+    enum class Saved { Added, Changed, Same };
+    std::string save_item(Item& item, std::int64_t user, std::int64_t now, Saved& result);
+    void delete_item(const Item& item, std::int64_t user, std::int64_t now);
+
+    // The Mini App (bot_app.cpp). It gets the data in its link and sends back a list of changes.
+    std::string app_link(std::int64_t user, std::int64_t now);
+    nlohmann::json app_keyboard(std::int64_t user, std::int64_t now);
+    void on_app_data(Context& c, const std::string& data);
+    std::string save_from_app(Context& c, const nlohmann::json& change, bool is_new, Item& item);
+    // The link in the button is out of date for these users.
+    void app_changed(const std::vector<std::int64_t>& users, std::int64_t now);
+    void refresh_app_buttons(std::int64_t now);
+    void forget_app_message(std::int64_t user, std::int64_t now);
+
     // "Item" as it would be saved from the draft.
     Item item_from(const Draft& draft, std::int64_t user) const;
     std::string card(const Item& item, std::int64_t viewer, std::int64_t now);
@@ -78,4 +99,5 @@ private:
 
     Store& store_;
     std::vector<std::int64_t> users_;
+    std::string app_url_;
 };

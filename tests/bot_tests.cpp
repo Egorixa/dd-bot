@@ -20,6 +20,19 @@ std::int64_t at(std::int64_t day, int hour, int minute = 0) {
     return msk::to_utc(day, hour * 60 + minute);
 }
 
+std::string decode_base64url(const std::string& text) {
+    std::string result;
+    unsigned buffer = 0;
+    int bits = 0;
+    for (const char c : text) {
+        const auto value = std::string("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_").find(c);
+        CHECK(value != std::string::npos);
+        buffer = buffer << 6 | static_cast<unsigned>(value);
+        if ((bits += 6) >= 8) result += static_cast<char>(buffer >> (bits -= 8) & 255);
+    }
+    return result;
+}
+
 // What a person sees: messages with buttons that can be edited.
 struct Screen {
     std::int64_t message_id = 0;
@@ -29,9 +42,26 @@ struct Screen {
 
 class Chat {
 public:
-    explicit Chat(std::vector<std::int64_t> users = {kEgor, kSasha}, std::int64_t start = at(kMonday, 9))
-        : now(start), store(":memory:"), bot(store, users, now) {
+    explicit Chat(std::vector<std::int64_t> users = {kEgor, kSasha}, std::int64_t start = at(kMonday, 9),
+                  const std::string& app_url = "")
+        : now(start), store(":memory:"), bot(store, users, now, app_url) {
         deliver();
+    }
+
+    // The Mini App sends its changes.
+    void send_app_data(std::int64_t user, const std::string& data) {
+        handle({{"update_id", ++update_},
+                {"message",
+                 {{"from", {{"id", user}, {"first_name", user == kEgor ? "Егор" : "Саша"}}},
+                  {"chat", {{"id", user}, {"type", "private"}}},
+                  {"web_app_data", {{"data", data}, {"button_text", "Календарь"}}}}}});
+    }
+
+    // What the page sees in its link.
+    json app_data(std::int64_t user) {
+        const auto& link = links[user];
+        CHECK(link.size() < 8000 && link.starts_with("https://app.test/#d="));
+        return json::parse(decode_base64url(link.substr(link.find("#d=") + 3)));
     }
 
     void type(std::int64_t user, const std::string& text) {
@@ -105,7 +135,7 @@ public:
         press_data(user, screen(user).message_id,
                    "w:" + std::to_string(draft->id) + ":day:" + std::to_string(day));
         time.empty() ? press(user, "Без времени") : type(user, time);
-        press(user, who);
+        if (!who.empty()) press(user, who);  // not asked if there is only one user
         press(user, "Сохранить");
     }
 
@@ -113,6 +143,7 @@ public:
     Store store;
     Bot bot;
     std::map<std::int64_t, std::vector<Screen>> chats;
+    std::map<std::int64_t, std::string> links;  // of the Mini App button
     std::string toast;
     Bot::Handled last;
     json last_update;
@@ -125,9 +156,14 @@ private:
             if (request->method == "sendMessage" || request->method == "editMessageText") {
                 const auto text = p.at("text").get<std::string>();
                 CHECK(!text.empty() && utf16_length(text) <= 4096);
-                const json& keyboard = p.at("reply_markup").at("inline_keyboard");
+                const auto user = p.at("chat_id").get<std::int64_t>();
+                const json markup = p.value("reply_markup", json::object());
+                if (markup.contains("keyboard")) {
+                    links[user] = markup.at("keyboard").at(0).at(0).at("web_app").at("url");
+                }
+                const json keyboard = markup.value("inline_keyboard", json::array());
                 check_keyboard(keyboard);
-                auto& chat = chats[p.at("chat_id").get<std::int64_t>()];
+                auto& chat = chats[user];
                 if (request->method == "sendMessage") {
                     chat.push_back({++message_id_, text, keyboard});
                 } else {
@@ -146,11 +182,16 @@ private:
                 screen(p.at("chat_id").get<std::int64_t>()).keyboard = keyboard;
             } else if (request->method == "answerCallbackQuery") {
                 toast = p.value("text", "");
+            } else if (request->method == "deleteMessage") {
+                auto& chat = chats[p.at("chat_id").get<std::int64_t>()];
+                const auto size = chat.size();
+                std::erase_if(chat, [&](const Screen& s) { return s.message_id == p.at("message_id"); });
+                CHECK(chat.size() == size - 1);
             } else {
                 CHECK(request->method == "setMyCommands");
                 CHECK(p.at("commands").is_array() && p.at("commands").size() == 3);
             }
-            store.drop_outgoing(request->id);
+            bot.on_sent(*request, {{"message_id", message_id_}}, now);
         }
     }
 
@@ -354,7 +395,7 @@ void test_past_time() {
     chat.press(kEgor, "18:00");
     chat.now = at(kMonday, 19);
     chat.press(kEgor, "Сохранить");
-    CHECK(chat.toast == "Этот срок уже прошёл");
+    CHECK(chat.toast == "Этот срок уже прошёл.");
     CHECK(chat.store.active_items(kEgor, chat.now).size() == 1);
 }
 
@@ -620,6 +661,157 @@ void test_ping_choices() {
     CHECK(chat.has_button(kEgor, "в тот же день в 18:00") && !chat.has_button(kEgor, "накануне в 20:00"));
 }
 
+constexpr const char* kApp = "https://app.test/";
+
+void test_app_round_trip() {
+    Chat chat({kEgor, kSasha}, at(kMonday, 9), kApp);
+    chat.type(kSasha, "/start");
+    CHECK(chat.links.empty());
+    chat.now += 15;
+    chat.tick();
+    CHECK(contains(chat.screen(kEgor).text, "Появилась кнопка «Календарь»"));
+
+    const auto change = [&](const json& data) { chat.send_app_data(kEgor, data.dump()); };
+    change({{"v", 1},
+            {"add",
+             {{{"k", 0}, {"s", "Алгосы"}, {"n", "дз 7"}, {"d", kMonday + 1}, {"m", 1080}, {"w", 1}, {"p", {180, 60}}},
+              {{"k", 2}, {"s", "Матан"}, {"n", ""}, {"d", kMonday + 9}, {"m", -1}, {"w", 3}, {"p", {1680}}},
+              {{"k", 1}, {"s", "Линал"}, {"n", ""}, {"d", kMonday + 2}, {"m", 600}, {"w", 2}, {"p", {180}}}}}});
+    CHECK_EQUAL(chat.screen(kEgor).text,
+                "Добавлено\n• завтра 18:00  Алгосы: дз 7\n• ср 20.01  Матан: ЭКЗАМЕН (общий)\n"
+                "• ср 13.01 10:00  Линал: контрольная");
+    CHECK(contains(chat.screen(kSasha).text, "Новый дедлайн\n\nКонтрольная: Линал"));
+    CHECK(chat.store.next_ping_time() == at(kMonday + 1, 15));
+    CHECK(chat.store.pings(3).empty());  // no reminders about somebody else's item
+
+    // The answer brings the new data.
+    auto data = chat.app_data(kEgor);
+    CHECK(data.at("v") == 1 && data.at("t") == chat.now && data.at("m") == 0);
+    CHECK(data.at("u") == json({"Саша"}));
+    CHECK(data.at("s").size() == 3);
+    CHECK(data.at("i") ==
+          json::array({json::array({1, 0, "Алгосы", "дз 7", kMonday + 1, 1080, 1, {180, 60}}),
+                       json::array({3, 1, "Линал", "", kMonday + 2, 600, 2, json::array()}),
+                       json::array({2, 2, "Матан", "", kMonday + 9, -1, 3, json::array({1680})})}));
+
+    change({{"v", 1},
+            {"edit", {{{"id", 1}, {"k", 0}, {"s", "Алгосы"}, {"n", "дз 8"}, {"d", kMonday + 1}, {"m", 1080}, {"w", 1}, {"p", {60}}}}},
+            {"done", {2}},
+            {"del", {3, 77}}});
+    CHECK_EQUAL(chat.screen(kEgor).text,
+                "Изменено\n• завтра 18:00  Алгосы: дз 8\n\nГотово\n• ср 20.01  Матан: ЭКЗАМЕН (общий)\n\n"
+                "Удалено\n• ср 13.01 10:00  Линал: контрольная\n\nНе получилось\n• Одного из дедлайнов уже нет.");
+    CHECK(contains(chat.screen(kSasha).text, "Дедлайн удалён"));
+    CHECK(chat.app_data(kEgor).at("i").size() == 1);
+    CHECK(chat.store.next_ping_time() == at(kMonday + 1, 17));
+
+    // Sasha has not done the exam; the button of his is refreshed a bit later.
+    chat.now += 15;
+    chat.tick();
+    CHECK_EQUAL(chat.screen(kSasha).text, "Календарь обновлён.");
+    data = chat.app_data(kSasha);
+    CHECK(data.at("i").size() == 1 && data.at("i").at(0).at(2) == "Матан" && data.at("i").at(0).at(6) == 3);
+}
+
+void test_app_button_is_refreshed() {
+    Chat chat({kEgor}, at(kMonday, 9), kApp);
+    chat.now += 15;
+    chat.tick();
+    CHECK(chat.messages(kEgor) == 1);
+    chat.now += 3600;
+    chat.tick();
+    CHECK(chat.messages(kEgor) == 1);  // nothing has changed
+
+    chat.store.add_item(make(Kind::Homework, "Алгосы", "", kMonday + 1, -1, {kEgor}), chat.now);
+    chat.type(kEgor, "/list");
+    chat.press(kEgor, "1");
+    chat.press(kEgor, "✅ Готово");
+    CHECK(chat.bot.seconds_to_next_event(chat.now) == 15);
+    chat.now += 10;
+    chat.press_data(kEgor, chat.screen(kEgor).message_id, "undo:1:mine:0");
+    chat.now += 10;
+    chat.tick();
+    CHECK(chat.messages(kEgor) == 2);  // several changes in a row are one message
+    chat.now += 5;
+    chat.tick();
+    CHECK_EQUAL(chat.screen(kEgor).text, "Календарь обновлён.");
+    CHECK(chat.messages(kEgor) == 2);  // the previous one is removed
+    CHECK(chat.app_data(kEgor).at("i").size() == 1);
+
+    // Without the page nothing of this happens.
+    Chat plain({kEgor});
+    plain.add(kEgor, "Домашка", "Алгосы", "", kMonday + 1, "", "");
+    plain.now += 60;
+    plain.tick();
+    CHECK(plain.links.empty());
+}
+
+void test_app_rejects_bad_data() {
+    Chat chat({kEgor, kSasha}, at(kMonday, 9), kApp);
+    chat.type(kSasha, "/start");
+    const auto secret =
+        chat.store.add_item(make(Kind::Homework, "Секрет", "", kMonday + 1, -1, {kSasha}), chat.now);
+    for (const char* text : {"", "null", "[]", "{", "42", "{\"v\":2}", "{\"v\":\"1\"}"}) {
+        chat.send_app_data(kEgor, text);
+        CHECK(contains(chat.screen(kEgor).text, "Страница устарела"));
+    }
+    chat.send_app_data(kEgor, "{\"v\":1}");
+    CHECK_EQUAL(chat.screen(kEgor).text, "Изменений нет.");
+
+    const json good = {{"k", 0}, {"s", "Алгосы"}, {"n", ""}, {"d", kMonday + 1}, {"m", 600}, {"w", 1}, {"p", {60}}};
+    const std::vector<std::pair<const char*, json>> spoiled = {
+        {"k", 3}, {"k", "0"}, {"k", nullptr}, {"s", ""}, {"s", 5}, {"s", " \n"}, {"d", kMonday - 1},
+        {"d", "x"}, {"d", 1e300}, {"d", kMonday + 100000}, {"d", INT64_MAX}, {"m", 1440}, {"m", -2},
+        {"w", 0}, {"w", 4}, {"w", -1}};
+    for (const auto& [key, value] : spoiled) {
+        json item = good;
+        item[key] = value;
+        chat.send_app_data(kEgor, json{{"v", 1}, {"add", json::array({item})}}.dump());
+        CHECK(chat.screen(kEgor).text.starts_with("Не получилось\n"));
+        CHECK(chat.store.active_items(kEgor, chat.now).empty());
+    }
+    for (const json& value : {json(5), json("x"), json::object(), json::array({1, "2", nullptr, 1.5})}) {
+        chat.send_app_data(kEgor, json{{"v", 1}, {"add", value}, {"edit", value}, {"done", value}, {"del", value}}.dump());
+        CHECK(!chat.last.malformed);
+    }
+
+    // Somebody else's item cannot be touched, and its name is not shown.
+    json stolen = good;
+    stolen["id"] = secret;
+    chat.send_app_data(kEgor, json{{"v", 1}, {"edit", json::array({stolen})}, {"done", {secret}}, {"del", {secret}}}.dump());
+    CHECK(!contains(chat.screen(kEgor).text, "Секрет"));
+    const auto item = chat.store.item(secret);
+    CHECK(item && item->subject == "Секрет" && !item->assignees.at(0).done);
+
+    json odd = good;  // unknown reminders are ignored
+    odd["p"] = {60, 61, "180", nullptr};
+    chat.send_app_data(kEgor, json{{"v", 1}, {"add", json::array({odd})}}.dump());
+    CHECK(chat.store.pings(secret + 1).size() == 1);
+
+    chat.send_app_data(kStranger, json{{"v", 1}, {"add", json::array({good})}}.dump());
+    CHECK(chat.last.stranger == kStranger && chat.messages(kStranger) == 0);
+}
+
+void test_app_link_is_limited() {
+    Chat chat({kEgor}, at(kMonday, 9), kApp);
+    std::string title;
+    for (int i = 0; i < 75; ++i) title += "ы😀";
+    for (int i = 0; i < 60; ++i) {
+        chat.store.add_item(make(Kind::Homework, "Предмет " + std::to_string(i), title, kMonday + i, -1, {kEgor}), chat.now);
+    }
+    chat.now += 15;
+    chat.tick();
+    const auto data = chat.app_data(kEgor);  // checks the length
+    const auto shown = data.at("i").size();
+    CHECK(shown > 5 && data.at("m") == 60 - shown);
+    CHECK(data.at("i").at(0).at(2) == "Предмет 0");  // the nearest ones are kept
+
+    std::vector<std::int64_t> ids;
+    for (int i = 1; i <= 60; ++i) ids.push_back(i);
+    chat.send_app_data(kEgor, json{{"v", 1}, {"done", ids}}.dump());  // the length of the answer
+    CHECK(chat.store.active_items(kEgor, chat.now).empty());
+}
+
 void test_new_user_gets_no_digest_at_once() {
     Chat chat({kEgor}, at(kMonday, 14));
     chat.tick();
@@ -694,6 +886,10 @@ void bot_tests() {
     test_pings_of_finished_items();
     test_pings_follow_the_due_time();
     test_ping_choices();
+    test_app_round_trip();
+    test_app_button_is_refreshed();
+    test_app_rejects_bad_data();
+    test_app_link_is_limited();
     test_new_user_gets_no_digest_at_once();
     test_long_texts();
     test_updates();

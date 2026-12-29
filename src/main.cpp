@@ -46,39 +46,43 @@ bool is_temporary(const ApiError& e) { return e.code == 429 || e.code >= 500; }
 // Telegram does not accept the token.
 bool is_fatal(const ApiError& e) { return e.code == 401 || e.code == 404; }
 
-// A repeated press edits a message into itself, and a late answer to a press is refused.
-// Both are normal and not worth a line in the log.
+// A repeated press edits a message into itself, a late answer to a press is refused, and
+// messages older than two days cannot be deleted. All this is not worth a line in the log.
 bool is_harmless(const ApiError& e, const std::string& method) {
-    return e.code == 400 && (method.rfind("edit", 0) == 0 || method == "answerCallbackQuery");
+    return e.code == 400 && (method.starts_with("edit") || method == "deleteMessage" ||
+                              method == "answerCallbackQuery");
 }
 
 // Sends everything that waits in the queue. Stops at the first temporary error:
 // the rest stays in the database for the next attempt.
-void send_queued(Telegram& telegram, Store& store) {
+void send_queued(Telegram& telegram, Store& store, Bot& bot) {
     while (const auto request = store.next_outgoing(std::time(nullptr))) {
         try {
+            nlohmann::json result;
             if (request->method == "sendDocument") {
                 // An old copy may have been removed while Telegram was unavailable.
                 if (std::filesystem::exists(request->params.at("document").get<std::string>())) {
-                    telegram.upload(request->method, request->params, "document", kUploadSeconds);
+                    result = telegram.upload(request->method, request->params, "document",
+                                             kUploadSeconds);
                 }
             } else {
-                telegram.call(request->method, request->params, kRequestSeconds);
+                result = telegram.call(request->method, request->params, kRequestSeconds);
             }
+            bot.on_sent(*request, result, std::time(nullptr));
         } catch (const ApiError& e) {
             if (is_temporary(e) || is_fatal(e)) throw;
             if (!is_harmless(e, request->method)) {
                 log_warning(request->method + " rejected: " + e.what());
             }
+            store.drop_outgoing(request->id);
         }
-        store.drop_outgoing(request->id);
     }
 }
 
 int run(const Config& config) {
     Telegram telegram(config, g_stop);
     Store store(config.db_path);
-    Bot bot(store, config.allowed_ids, std::time(nullptr));
+    Bot bot(store, config.allowed_ids, std::time(nullptr), config.app_url);
     // The first user on the list is the owner.
     Backup backup(store, std::filesystem::path(config.db_path).parent_path() / "backup",
                   config.allowed_ids.empty() ? 0 : config.allowed_ids.front());
@@ -102,7 +106,7 @@ int run(const Config& config) {
             if (const auto error = backup.tick(std::time(nullptr)); !error.empty()) {
                 log_warning(error);
             }
-            send_queued(telegram, store);
+            send_queued(telegram, store, bot);
 
             // Wakes up exactly when the next digest or reminder is due.
             const auto wait = std::clamp<std::int64_t>(

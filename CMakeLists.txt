@@ -31,7 +31,7 @@ if(NOT nlohmann_json_FOUND)
 endif()
 
 add_library(ddbot_core STATIC 
-  src/backup.cpp src/bot.cpp src/config.cpp src/format.cpp src/msk_time.cpp src/store.cpp
+  src/backup.cpp src/bot.cpp src/bot_app.cpp src/config.cpp src/format.cpp src/msk_time.cpp src/store.cpp
   src/telegram.cpp)
 target_include_directories(ddbot_core PUBLIC src)
 target_link_libraries(ddbot_core PUBLIC CURL::libcurl ${sqlite_target} nlohmann_json::nlohmann_json)

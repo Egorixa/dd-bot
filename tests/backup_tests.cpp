@@ -5,6 +5,7 @@
 #include <string>
 
 #include <sqlite3.h>
+#include <unistd.h>
 
 #include "backup.hpp"
 #include "check.hpp"
@@ -19,9 +20,10 @@ const std::int64_t kMonday = msk::day_of(1799614800);  // 2027-01-11
 
 class Directory {
 public:
-    explicit Directory(const std::string& name)
-        : path(fs::temp_directory_path() / ("ddbot-test-" + name + "-" + std::to_string(std::rand()))) {
-        fs::create_directories(path);
+    Directory() {
+        std::string name = (fs::temp_directory_path() / "ddbot-test-XXXXXX").string();
+        CHECK(mkdtemp(name.data()) != nullptr);
+        path = name;
     }
     ~Directory() { fs::remove_all(path); }
     std::set<std::string> files() const {
@@ -45,7 +47,7 @@ int drain(Store& store, const std::string& method, std::int64_t now) {
 }
 
 void test_schedule() {
-    Directory directory("schedule");
+    Directory directory;
     Store store(":memory:");
     store.ensure_user(kOwner, 0);
     Backup backup(store, directory.path, kOwner);
@@ -72,7 +74,7 @@ void test_schedule() {
 }
 
 void test_failure() {
-    Directory directory("failure");
+    Directory directory;
     const auto blocked = directory.path / "backup";
     std::ofstream(blocked) << "a file where the directory should be";
     Store store(":memory:");
@@ -89,7 +91,7 @@ void test_failure() {
 }
 
 void test_damaged_copy() {
-    Directory directory("damaged");
+    Directory directory;
     const auto file = (directory.path / "x.db").string();
     CHECK(!Store::is_healthy(file));
     std::ofstream(file) << std::string(5000, 'x');
@@ -98,7 +100,7 @@ void test_damaged_copy() {
 
 // The database made by the previous version is upgraded and keeps its data.
 void test_migration() {
-    Directory directory("migration");
+    Directory directory;
     const auto file = (directory.path / "x.db").string();
     std::int64_t id = 0;
     {

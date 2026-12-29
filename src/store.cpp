@@ -434,13 +434,13 @@ void Store::enqueue(const std::string& method, const nlohmann::json& params, std
 
 std::optional<Outgoing> Store::next_outgoing(std::int64_t now) {
     const std::int64_t oldest = now - kOutgoingLifetime;
-    Statement s(db_.get(), "SELECT id, method, params, created_at FROM outbox ORDER BY id LIMIT 1");
+    Statement s(db_.get(), "SELECT id, method, params, created_at, key FROM outbox ORDER BY id LIMIT 1");
     if (!s.step()) return std::nullopt;
     if (s.number(3) < oldest) {
         Statement(db_.get(), "DELETE FROM outbox WHERE created_at < ?", oldest).run();
         return next_outgoing(now);
     }
-    return Outgoing{s.number(0), s.text(1), nlohmann::json::parse(s.text(2))};
+    return Outgoing{s.number(0), s.text(4), s.text(1), nlohmann::json::parse(s.text(2))};
 }
 
 void Store::drop_outgoing(std::int64_t id) {

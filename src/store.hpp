@@ -63,6 +63,7 @@ struct Draft {
 
 struct Outgoing {
     std::int64_t id = 0;
+    std::string key;
     std::string method;
     nlohmann::json params;
 };

@@ -134,8 +134,9 @@ json calendar(const std::string& prefix, int month, std::int64_t today) {
 
 }  // namespace
 
-Bot::Bot(Store& store, const std::vector<std::int64_t>& allowed_ids, std::int64_t now)
-    : store_(store) {
+Bot::Bot(Store& store, const std::vector<std::int64_t>& allowed_ids, std::int64_t now,
+         std::string app_url)
+    : store_(store), app_url_(std::move(app_url)) {
     for (const auto id : allowed_ids) {
         if (!is_allowed(id)) users_.push_back(id);
     }
@@ -154,6 +155,10 @@ Bot::Bot(Store& store, const std::vector<std::int64_t>& allowed_ids, std::int64_
                                               command("list", "Список дедлайнов"),
                                               command("settings", "Время сводки")})}},
                    now, "commands");
+    // Whoever has not seen the button of the Mini App yet gets it at once.
+    for (const auto id : users_) {
+        if (store_.state("app_shown:" + std::to_string(id)) == 0) app_changed({id}, now);
+    }
     transaction.commit();
 }
 
@@ -190,7 +195,9 @@ Bot::Handled Bot::handle(const json& update, std::int64_t now) {
             store_.save_user(user);
         }
 
-        if (is_message) {
+        if (is_message && event.contains("web_app_data")) {
+            on_app_data(c, event.at("web_app_data").at("data").get<std::string>());
+        } else if (is_message) {
             on_text(c, event.value("text", ""));
         } else {
             if (event.contains("message")) {
@@ -214,6 +221,7 @@ void Bot::on_text(Context& c, const std::string& text) {
         if (command == "/add") return start_add(c);
         if (command == "/list") return show_list(c, "mine", 0);
         if (command == "/settings") return show_settings(c);
+        if (command == "/start") app_changed({c.user}, c.now);  // brings a lost button back
         return show_help(c);
     }
     if (auto draft = store_.draft(c.user)) return on_draft_text(c, *draft, text);
@@ -415,6 +423,7 @@ void Bot::toggle_ping(Context& c, const Item& item, int before) {
     for (const auto& ping : store_.pings(item.id)) {
         if (ping.user != c.user || ping.before != before || ping.sent) continue;
         store_.drop_ping(item.id, c.user, before);
+        app_changed({c.user}, c.now);
         c.toast = "Не напомню";
         return;
     }
@@ -423,6 +432,7 @@ void Bot::toggle_ping(Context& c, const Item& item, int before) {
         return;
     }
     store_.save_ping({item.id, c.user, before, at, false});
+    app_changed({c.user}, c.now);
     c.toast = "Напомню " + ping_name(before);
 }
 
@@ -461,11 +471,13 @@ void Bot::on_item_button(Context& c, const Args& args) {
     }
     if (action == "done") {
         store_.set_done(item->id, c.user, true, c.now);
+        app_changed(users, c.now);
         c.toast = "Готово";
         return show_list(c, view, page);
     }
     if (action == "undo") {
         store_.set_done(item->id, c.user, false, c.now);
+        app_changed(users, c.now);
         return show_item(c, *store_.item(item->id), view, page);
     }
     const std::string tail = ":" + args[1] + ":" + view + ":" + std::to_string(page);
@@ -478,10 +490,7 @@ void Bot::on_item_button(Context& c, const Args& args) {
                                       button("Оставить", "item" + tail)})}));
     }
     if (action == "delete") {
-        store_.delete_item(item->id, c.now);
-        for (const auto user : users) {
-            if (user != c.user) notify(user, "Дедлайн удалён", *item, c.now, false);
-        }
+        delete_item(*item, c.user, c.now);
         c.toast = "Удалено";
         return show_list(c, view, page);
     }
@@ -550,6 +559,7 @@ void Bot::on_pause(Context& c, bool paused) {
 void Bot::tick(std::int64_t now) {
     send_digests(now);
     send_pings(now);
+    refresh_app_buttons(now);
 }
 
 void Bot::send_pings(std::int64_t now) {
@@ -597,6 +607,11 @@ std::int64_t Bot::seconds_to_next_event(std::int64_t now) {
     std::int64_t result = 24 * 3600;
     if (const auto ping = store_.next_ping_time()) {
         result = std::clamp<std::int64_t>(*ping - now, 0, result);
+    }
+    for (const auto id : users_) {
+        if (const auto refresh = store_.state("app_refresh:" + std::to_string(id))) {
+            result = std::clamp<std::int64_t>(refresh - now, 0, result);
+        }
     }
     for (const auto id : users_) {
         const User user = store_.user(id);
@@ -837,54 +852,76 @@ void Bot::on_draft_text(Context& c, Draft& draft, const std::string& text) {
     show_step(c, draft);
 }
 
-void Bot::save(Context& c, Draft& draft) {
-    Item item = item_from(draft, c.user);
+std::string Bot::save_item(Item& item, std::int64_t user, std::int64_t now, Saved& result) {
     std::vector<std::int64_t> before;  // who already knows about the item
-    std::string title = "Добавил";
-
-    if (draft.item_id) {
-        const auto old = store_.item(draft.item_id);
-        if (!old) {
-            store_.drop_draft(c.user);
-            return show(c, "Этот дедлайн уже удалили.", main_keyboard());
-        }
+    result = Saved::Added;
+    if (item.id) {
+        const auto old = store_.item(item.id);
+        if (!old) return "Этот дедлайн уже удалили.";
         before = involved(*old);
+        if (std::find(before.begin(), before.end(), user) == before.end()) {
+            return "Этот дедлайн уже удалили.";
+        }
         item.creator = old->creator;
         if (same_content(*old, item)) {
-            store_.drop_draft(c.user);
-            return show(c, "Ничего не изменилось.", main_keyboard());
+            result = Saved::Same;
+            item = *old;
+            return "";
         }
-        store_.update_item(item, c.now);
-        move_pings(*old, item, c.now);
-        title = "Изменил";
+        if (item.due_at != old->due_at && item.due_at <= now) return "Этот срок уже прошёл.";
+        store_.update_item(item, now);
+        move_pings(*old, item, now);
+        result = Saved::Changed;
     } else {
-        if (item.due_at <= c.now) {
-            c.toast = "Этот срок уже прошёл";
-            draft.step = "date";
-            store_.save_draft(c.user, draft);
-            return show_step(c, draft);
-        }
-        item.id = store_.add_item(item, c.now);
+        if (item.due_at <= now) return "Этот срок уже прошёл.";
+        item.creator = user;
+        item.id = store_.add_item(item, now);
     }
-    store_.drop_draft(c.user);
     item = *store_.item(item.id);
 
     const auto after = involved(item);
-    const auto contains = [](const std::vector<std::int64_t>& users, std::int64_t user) {
-        return std::find(users.begin(), users.end(), user) != users.end();
+    const auto contains = [](const std::vector<std::int64_t>& users, std::int64_t id) {
+        return std::find(users.begin(), users.end(), id) != users.end();
     };
-    for (const auto user : users_) {
-        if (user == c.user) continue;
-        if (contains(before, user) && contains(after, user)) {
-            notify(user, "Дедлайн изменён", item, c.now, true);
-        } else if (contains(after, user)) {
-            notify(user, "Новый дедлайн", item, c.now, true);
-        } else if (contains(before, user)) {
-            notify(user, "Этот дедлайн больше не на тебе", item, c.now, false);
+    for (const auto other : users_) {
+        if (other == user) continue;
+        if (contains(before, other) && contains(after, other)) {
+            notify(other, "Дедлайн изменён", item, now, true);
+        } else if (contains(after, other)) {
+            notify(other, "Новый дедлайн", item, now, true);
+        } else if (contains(before, other)) {
+            notify(other, "Этот дедлайн больше не на тебе", item, now, false);
         }
     }
+    app_changed(before, now);
+    app_changed(after, now);
+    return "";
+}
 
-    std::string text = title + "\n\n" + card(item, c.user, c.now);
+void Bot::delete_item(const Item& item, std::int64_t user, std::int64_t now) {
+    store_.delete_item(item.id, now);
+    for (const auto other : involved(item)) {
+        if (other != user) notify(other, "Дедлайн удалён", item, now, false);
+    }
+    app_changed(involved(item), now);
+}
+
+void Bot::save(Context& c, Draft& draft) {
+    Item item = item_from(draft, c.user);
+    Saved result{};
+    const auto problem = save_item(item, c.user, c.now, result);
+    if (!problem.empty() && !draft.item_id) {
+        c.toast = problem;
+        draft.step = "date";
+        store_.save_draft(c.user, draft);
+        return show_step(c, draft);
+    }
+    store_.drop_draft(c.user);
+    if (!problem.empty()) return show(c, problem, main_keyboard());
+    if (result == Saved::Same) return show(c, "Ничего не изменилось.", main_keyboard());
+
+    std::string text =
+        (result == Saved::Added ? "Добавил\n\n" : "Изменил\n\n") + card(item, c.user, c.now);
     const std::int64_t today = msk::day_of(c.now);
     if (is_assigned(item, c.user) && item.due_at > c.now && msk::day_of(item.due_at) == today &&
         store_.user(c.user).digest_last_day >= today) {

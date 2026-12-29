@@ -66,6 +66,10 @@ Config load_config(const GetEnv& get_env) {
         const auto directory = get(get_env, "STATE_DIRECTORY");
         config.db_path = directory.empty() ? "ddbot.db" : directory + "/ddbot.db";
     }
+    config.app_url = get(get_env, "DDBOT_APP_URL");
+    if (!config.app_url.empty() && !config.app_url.starts_with("https://")) {
+        throw std::invalid_argument("DDBOT_APP_URL must start with https://");
+    }
     config.allowed_ids = parse_ids(get(get_env, "DDBOT_ALLOWED_IDS"));
     return config;
 }

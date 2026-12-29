@@ -46,6 +46,8 @@ void test_config() {
     CHECK(config.db_path == "ddbot.db");
     CHECK(config.allowed_ids.size() == 1);
     CHECK(config_from({{"DDBOT_TOKEN", "1:a"}, {"STATE_DIRECTORY", "/s"}}).db_path == "/s/ddbot.db");
+    CHECK(config.app_url.empty());
+    CHECK(rejects([] { config_from({{"DDBOT_TOKEN", "1:a"}, {"DDBOT_APP_URL", "http://x"}}); }));
     CHECK(rejects([] { config_from({}); }));
     CHECK(rejects([] { config_from({{"DDBOT_TOKEN", "no-colon"}}); }));
     CHECK(rejects([] { config_from({{"DDBOT_TOKEN", "1:a/../b"}}); }));
@@ -80,6 +82,10 @@ void test_texts() {
     CHECK_EQUAL(clean_text("ab cd", 3), "ab…");
     CHECK(utf16_length("aж😀") == 4);
     CHECK_EQUAL(msk::iso_date(msk::day_of(1799614800) - 11), "2026-12-31");
+    CHECK_EQUAL(base64url(""), "");
+    CHECK_EQUAL(base64url("a"), "YQ");
+    CHECK_EQUAL(base64url("ab"), "YWI");
+    CHECK_EQUAL(base64url("abc\xff\xfe\xfd"), "YWJj__79");
     CHECK_EQUAL(time_left(3 * 3600 - 2), "3 ч");
     CHECK_EQUAL(time_left(59 * 60), "59 мин");
     CHECK_EQUAL(time_left(25 * 3600), "25 ч");

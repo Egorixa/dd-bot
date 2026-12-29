@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Календарь дедлайнов</title>
+<link rel="stylesheet" href="style.css?v=1">
+<script src="app.js?v=1" defer></script>
+</head>
+<body>
+
+<main id="home" hidden>
+  <section class="card">
+    <div class="month">
+      <button type="button" class="icon" id="prev" aria-label="Предыдущий месяц">‹</button>
+      <h1 id="month-title"></h1>
+      <button type="button" class="icon" id="next" aria-label="Следующий месяц">›</button>
+    </div>
+    <div class="weekdays" aria-hidden="true">
+      <span>пн</span><span>вт</span><span>ср</span><span>чт</span><span>пт</span><span>сб</span><span>вс</span>
+    </div>
+    <div class="days" id="days"></div>
+    <div class="legend">
+      <span><i class="dot kind-0"></i>домашка</span>
+      <span><i class="dot kind-1"></i>контрольная</span>
+      <span><i class="dot kind-2"></i>экзамен</span>
+    </div>
+  </section>
+
+  <button type="button" class="wide" id="add">Добавить дедлайн</button>
+  <div id="list"></div>
+  <p class="note" id="as-of"></p>
+</main>
+
+<form id="form" hidden autocomplete="off" novalidate>
+  <h1 id="form-title"></h1>
+
+  <div class="segments" id="kind" role="radiogroup" aria-label="Тип"></div>
+
+  <label class="field">
+    <span>Предмет</span>
+    <input id="subject" type="text" maxlength="40" enterkeyhint="next">
+  </label>
+  <div class="chips" id="subjects"></div>
+
+  <label class="field">
+    <span id="title-label"></span>
+    <input id="title" type="text" maxlength="150" enterkeyhint="done">
+  </label>
+
+  <div class="pair">
+    <label class="field">
+      <span>Дата</span>
+      <input id="date" type="date">
+    </label>
+    <label class="field">
+      <span>Время</span>
+      <input id="time" type="time">
+    </label>
+  </div>
+  <p class="note left" id="time-note"></p>
+
+  <div id="who-block">
+    <p class="caption">Кому</p>
+    <div class="segments" id="who" role="radiogroup" aria-label="Кому"></div>
+  </div>
+
+  <div id="pings-block">
+    <p class="caption">Напомнить отдельно</p>
+    <div class="chips" id="pings"></div>
+  </div>
+
+  <p class="error" id="error" role="alert"></p>
+  <div class="actions">
+    <button type="submit" class="wide" id="apply"></button>
+    <button type="button" class="wide plain" id="back">Назад</button>
+    <button type="button" class="wide plain danger" id="remove">Удалить дедлайн</button>
+  </div>
+</form>
+
+<div id="bar" hidden>
+  <button type="button" class="wide" id="save"></button>
+</div>
+
+<p id="message" class="message" hidden></p>
+<noscript><p class="message">Для календаря нужен JavaScript.</p></noscript>
+</body>
+</html>
