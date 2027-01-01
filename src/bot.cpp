@@ -17,6 +17,8 @@ constexpr std::int64_t kPageSize = 10;
 constexpr int kMonthsAhead = 12;
 constexpr std::int64_t kPauseReminderDays = 14;
 constexpr std::int64_t kMaxPauseDays = 400;
+constexpr std::int64_t kNoteConnectionEvery = 600;
+constexpr std::int64_t kLongBreak = 6 * 3600;
 constexpr std::size_t kMaxSubject = 40;
 constexpr std::size_t kMaxTitle = 150;
 constexpr std::size_t kMaxName = 30;
@@ -630,6 +632,24 @@ void Bot::tick(std::int64_t now) {
     send_digests(now);
     send_pings(now);
     refresh_app_buttons(now);
+}
+
+void Bot::on_connection(std::int64_t now) {
+    const auto last = store_.state("online_at");
+    if (last != 0 && now - last < kNoteConnectionEvery) return;
+    Store::Transaction transaction(store_);
+    store_.set_state("online_at", now);
+    if (last != 0 && now - last >= kLongBreak) {
+        for (const auto id : users_) {
+            send(id,
+                 "Я был без связи с Telegram примерно с " + msk::day_short(msk::day_of(last)) + " " +
+                     msk::clock(msk::minute_of(last)) +
+                     " до этой минуты. Сводки и напоминания могли не прийти вовремя, а сообщения мне "
+                     "могли потеряться. Проверь список.",
+                 main_keyboard(), now, "break:" + std::to_string(id));
+        }
+    }
+    transaction.commit();
 }
 
 void Bot::send_pings(std::int64_t now) {

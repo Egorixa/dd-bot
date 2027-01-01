@@ -28,6 +28,10 @@ public:
     // Must be called for every request that Telegram has accepted. Removes it from the queue.
     void on_sent(const Outgoing& request, const nlohmann::json& result, std::int64_t now);
 
+    // Must be called whenever Telegram answers. After a long break tells the users about it:
+    // nobody else can, and Telegram drops undelivered messages after a day.
+    void on_connection(std::int64_t now);
+
     // Queues the digests and reminders that are due.
     void tick(std::int64_t now);
     // Time until tick() has something to do.

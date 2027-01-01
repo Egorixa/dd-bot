@@ -6,6 +6,7 @@ namespace {
 
 constexpr std::int64_t kHomeworkHorizon = 14;
 constexpr std::int64_t kExamHorizon = 30;
+constexpr std::size_t kLaterItems = 5;
 
 bool starts_character(char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; }
 
@@ -13,14 +14,14 @@ std::string due_time(const Item& item) {
     return item.has_time ? msk::clock(msk::minute_of(item.due_at)) : std::string();
 }
 
-std::string digest_line(const Item& item, std::int64_t today) {
+std::string digest_line(const Item& item, std::int64_t today, bool with_count) {
     const std::int64_t day = msk::day_of(item.due_at);
     std::string when;
     if (day != today && day != today + 1) when = msk::day_short(day);
     if (item.has_time) when += (when.empty() ? "" : " ") + due_time(item);
 
     std::string line = "• " + (when.empty() ? "" : when + "  ") + item_name(item);
-    if (item.kind != Kind::Homework && day > today + 1) line += ", через " + days_count(day - today);
+    if (with_count) line += ", через " + days_count(day - today);
     return line;
 }
 
@@ -165,31 +166,46 @@ std::string digest_text(const std::vector<Item>& items, std::int64_t now) {
     const std::int64_t today = msk::day_of(now);
     std::string text = msk::minute_of(now) < 12 * 60 ? "Доброе утро! " : "";
     text += msk::day_long(today);
+    if (items.empty()) return text + "\n\nДедлайнов нет.";
+
+    std::vector<Item> near, later;
+    for (const auto& item : items) {
+        const auto horizon = item.kind == Kind::Homework ? kHomeworkHorizon : kExamHorizon;
+        (msk::day_of(item.due_at) > today + horizon ? later : near).push_back(item);
+    }
 
     const char* section = "";
     std::size_t hidden = 0;
-    bool empty = true;
-    for (const auto& item : items) {
-        const std::int64_t day = msk::day_of(item.due_at);
-        const auto horizon = item.kind == Kind::Homework ? kHomeworkHorizon : kExamHorizon;
-        if (day > today + horizon) continue;
-        empty = false;
-
-        const char* own_section = item.due_at < now  ? "ПРОСРОЧЕНО"
-                                  : day == today     ? "СЕГОДНЯ"
-                                  : day == today + 1 ? "ЗАВТРА"
-                                                     : "ДАЛЬШЕ";
+    const auto add = [&](const Item& item, const char* own_section, bool with_count) {
         std::string block = "\n";
         if (std::string_view(section) != own_section) block += "\n" + std::string(own_section) + "\n";
-        block += digest_line(item, today);
+        block += digest_line(item, today, with_count);
         if (hidden > 0 || utf16_length(text) + utf16_length(block) > kMaxMessage) {
             ++hidden;
-            continue;
+            return;
         }
         section = own_section;
         text += block;
+    };
+
+    for (const auto& item : near) {
+        const std::int64_t day = msk::day_of(item.due_at);
+        add(item,
+            item.due_at < now  ? "ПРОСРОЧЕНО"
+            : day == today     ? "СЕГОДНЯ"
+            : day == today + 1 ? "ЗАВТРА"
+                               : "ДАЛЬШЕ",
+            item.kind != Kind::Homework && day > today + 1);
     }
-    if (empty) text += "\n\nБлижайших дедлайнов нет.";
+    if (near.empty()) text += "\n\nНа ближайшие 2 недели ничего нет.";
+    // Nothing should look forgotten, but a whole semester is too much for every morning.
+    for (std::size_t i = 0; i < later.size(); ++i) {
+        if (i < kLaterItems) {
+            add(later[i], "ПОЗЖЕ", true);
+        } else {
+            ++hidden;
+        }
+    }
     if (hidden > 0) text += "\n\nИ ещё " + std::to_string(hidden) + ", все в /list";
     return text;
 }

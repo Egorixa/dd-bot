@@ -23,6 +23,7 @@ constexpr int kPollSeconds = 50;
 constexpr int kRequestSeconds = 20;
 constexpr int kUploadSeconds = 60;
 constexpr int kMaxBackoff = 60;
+constexpr int kReportSeconds = 6 * 3600;
 constexpr std::size_t kMaxStrangersLogged = 20;
 
 volatile std::sig_atomic_t g_stop = 0;
@@ -89,17 +90,28 @@ int run(const Config& config) {
     std::set<std::int64_t> strangers;
     std::int64_t offset = 0;
     int backoff = 1;
-    bool failing = false;
+    bool online = false;
+    std::time_t failing_since = 0;
+    std::time_t reported_at = 0;
 
-    // Only the first failure in a row is logged, so an outage cannot flood the journal.
+    // An outage must not flood the journal, but a long one must stay visible in it.
     const auto on_failure = [&](const std::string& what, int delay) {
-        if (!failing) log_warning(what + ", retrying");
-        failing = true;
+        const std::time_t now = std::time(nullptr);
+        online = false;
+        if (failing_since == 0) {
+            failing_since = reported_at = now;
+            log_warning(what + ", retrying");
+        } else if (now - reported_at >= kReportSeconds) {
+            reported_at = now;
+            log_warning("no connection for " + std::to_string((now - failing_since) / 3600) +
+                        " h: " + what);
+        }
         wait_seconds(std::max(delay, backoff));
         backoff = std::min(backoff * 2, kMaxBackoff);
     };
 
-    log_info("started, users on the list: " + std::to_string(config.allowed_ids.size()));
+    log_info("started, users on the list: " + std::to_string(config.allowed_ids.size()) +
+             (config.proxy.empty() ? ", no fallback proxy" : ", fallback proxy is set"));
     while (!g_stop) {
         try {
             bot.tick(std::time(nullptr));
@@ -109,8 +121,9 @@ int run(const Config& config) {
             send_queued(telegram, store, bot);
 
             // Wakes up exactly when the next digest or reminder is due.
+            // The first request is short, to find out soon whether there is a connection.
             const auto wait = std::clamp<std::int64_t>(
-                bot.seconds_to_next_event(std::time(nullptr)), 1, kPollSeconds);
+                bot.seconds_to_next_event(std::time(nullptr)), 1, online ? kPollSeconds : 1);
             const auto updates = telegram.call("getUpdates",
                                                {{"offset", offset},
                                                 {"timeout", wait},
@@ -130,11 +143,11 @@ int run(const Config& config) {
             // after a quiet week, and an old offset would hide the new updates.
             if (updates.empty()) offset = 0;
 
-            if (failing) {
-                log_info(telegram.via_proxy() ? "connected via proxy" : "connected");
-            }
-            failing = false;
+            if (!online) log_info(telegram.via_proxy() ? "connected via proxy" : "connected");
+            online = true;
+            failing_since = 0;
             backoff = 1;
+            bot.on_connection(std::time(nullptr));
         } catch (const Stopped&) {
             break;
         } catch (const ApiError& e) {

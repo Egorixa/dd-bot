@@ -33,6 +33,10 @@ std::string decode_base64url(const std::string& text) {
     return result;
 }
 
+bool contains(const std::string& text, const std::string& part) {
+    return text.find(part) != std::string::npos;
+}
+
 // What a person sees: messages with buttons that can be edited.
 struct Screen {
     std::int64_t message_id = 0;
@@ -438,9 +442,9 @@ void test_digest() {
     add(make(Kind::Test, "Матан", "", kMonday + 1, 600, {kEgor, kSasha}));
     add(make(Kind::Homework, "Линал", "дз 3", kMonday + 4, -1, {kEgor}));
     add(make(Kind::Homework, "Линал", "дз 4", kMonday + 14, -1, {kEgor}));
-    add(make(Kind::Homework, "Линал", "дз 5", kMonday + 15, -1, {kEgor}));  // too far
+    add(make(Kind::Homework, "Линал", "дз 5", kMonday + 15, -1, {kEgor}));
     add(make(Kind::Exam, "Матан", "", kMonday + 30, 600, {kEgor}));
-    add(make(Kind::Exam, "Линал", "", kMonday + 31, 600, {kEgor}));  // too far
+    add(make(Kind::Exam, "Линал", "", kMonday + 31, 600, {kEgor}));
 
     chat.now = at(kMonday, 7, 59) + 59;
     chat.tick();
@@ -455,7 +459,9 @@ void test_digest() {
                 "СЕГОДНЯ\n• 23:59  Алгосы: дз 7\n• Английский: домашка\n\n"
                 "ЗАВТРА\n• 10:00  Матан: контрольная (общий)\n\n"
                 "ДАЛЬШЕ\n• пт 15.01  Линал: дз 3\n• пн 25.01  Линал: дз 4\n"
-                "• ср 10.02 10:00  Матан: ЭКЗАМЕН, через 30 дней");
+                "• ср 10.02 10:00  Матан: ЭКЗАМЕН, через 30 дней\n\n"
+                "ПОЗЖЕ\n• вт 26.01  Линал: дз 5, через 15 дней\n"
+                "• чт 11.02 10:00  Линал: ЭКЗАМЕН, через 31 день");
     CHECK_EQUAL(chat.screen(kSasha).text,
                 "Доброе утро! Понедельник, 11 января\n\nЗАВТРА\n• 10:00  Матан: контрольная (общий)");
     CHECK(chat.bot.seconds_to_next_event(chat.now) == 24 * 3600);
@@ -470,11 +476,50 @@ void test_digest() {
     CHECK(chat.messages(kEgor) == 2 && chat.messages(kSasha) == 2);
 }
 
+void test_digest_shows_distant_items() {
+    Chat chat({kEgor}, at(kMonday, 7));
+    chat.store.add_item(make(Kind::Homework, "Проект", "кт2", kMonday + 35, 1439, {kEgor}), chat.now);
+    chat.now = at(kMonday, 8);
+    chat.tick();
+    CHECK_EQUAL(chat.screen(kEgor).text,
+                "Доброе утро! Понедельник, 11 января\n\nНа ближайшие 2 недели ничего нет.\n\n"
+                "ПОЗЖЕ\n• пн 15.02 23:59  Проект: кт2, через 35 дней");
+
+    for (int i = 1; i <= 7; ++i) {
+        chat.store.add_item(make(Kind::Exam, "Предмет", "", kMonday + 35 + i, 600, {kEgor}), chat.now);
+    }
+    chat.now = at(kMonday + 1, 8);
+    chat.tick();
+    const auto& text = chat.screen(kEgor).text;
+    CHECK(contains(text, "сб 20.02") == false && contains(text, "пт 19.02 10:00"));
+    CHECK(text.ends_with("\n\nИ ещё 3, все в /list"));
+}
+
+void test_long_break() {
+    Chat chat({kEgor, kSasha}, at(kMonday, 12));
+    chat.bot.on_connection(chat.now);  // the first time there is nothing to compare with
+    for (int i = 0; i < 36; ++i) {
+        chat.now += 600;
+        chat.bot.on_connection(chat.now);
+    }
+    chat.now += 5 * 3600;  // a short one is not worth a message
+    chat.bot.on_connection(chat.now);
+    chat.tick();
+    CHECK(chat.messages(kEgor) == 0);
+
+    chat.now = at(kMonday + 2, 6);
+    chat.bot.on_connection(chat.now);
+    chat.bot.on_connection(chat.now + 1);
+    chat.tick();
+    CHECK(chat.messages(kEgor) == 1 && chat.messages(kSasha) == 1);
+    CHECK(contains(chat.screen(kEgor).text, "без связи с Telegram примерно с пн 11.01 23:00"));
+}
+
 void test_missed_digest() {
     Chat chat({kEgor}, at(kMonday - 1, 12));
     chat.now = at(kMonday, 21, 59);  // the bot was down all day
     chat.tick();
-    CHECK_EQUAL(chat.screen(kEgor).text, "Понедельник, 11 января\n\nБлижайших дедлайнов нет.");
+    CHECK_EQUAL(chat.screen(kEgor).text, "Понедельник, 11 января\n\nДедлайнов нет.");
     CHECK(chat.messages(kEgor) == 1);
 
     chat.now = at(kMonday + 1, 22);  // too late, waits for the morning
@@ -524,10 +569,6 @@ void test_settings() {
     chat.now = at(kMonday + 1, 9);
     chat.tick();
     CHECK(chat.messages(kEgor) == 2);
-}
-
-bool contains(const std::string& text, const std::string& part) {
-    return text.find(part) != std::string::npos;
 }
 
 void test_pings() {
@@ -1022,6 +1063,8 @@ void bot_tests() {
     test_past_time();
     test_calendar();
     test_digest();
+    test_digest_shows_distant_items();
+    test_long_break();
     test_missed_digest();
     test_unsent_digest_is_replaced();
     test_settings();

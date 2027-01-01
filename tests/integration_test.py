@@ -244,11 +244,13 @@ def falls_back_to_proxy(db):
     api = FakeTelegram([message(5, FRIEND)])
     bot = Bot("http://telegram.invalid", db, proxy=api.url)
     try:
-        wait_for(lambda: api.sent, "reply through the proxy")
+        wait_for(lambda: api.sent and api.polls, "reply through the proxy")
+        time.sleep(0.5)
     finally:
         code, log, _ = bot.stop()
         api.close()
     assert code == 0, (code, log)
+    assert "fallback proxy is set" in log and "connected via proxy" in log, log
     assert TOKEN not in log, log
 
 
@@ -316,7 +318,7 @@ def sends_the_digest_once(db):
     after = moscow_hour()
     api.close()
     if after < 22 and before <= after:
-        assert len(api.sent) == 1 and "дедлайнов нет" in api.sent[0]["text"], api.sent
+        assert len(api.sent) == 1 and "Дедлайнов нет" in api.sent[0]["text"], api.sent
     elif before >= 22 and after >= 22:
         assert not api.sent, api.sent  # too late for today
 
